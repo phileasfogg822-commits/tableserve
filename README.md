@@ -53,6 +53,22 @@ into Spice House (`admin`→owner, `staff`→waiter, `kitchen`→cook).
   Cash, Bank Transfer, Card, Google Pay, EasyPaisa, JazzCash. After payment
   the manager closes the order to free the table — only then does the guest
   page reset for the next customer.
+- **Mark table Available (owner + manager only)**: after a payment the
+  manager taps the big ✅ **Mark table Available** button — it sits on the
+  paid bill card in the Bills tab, next to each still-open paid bill in the
+  daily list, on every order row in the Orders tab (open + Paid history),
+  and on the floor table detail. It closes the order at ANY stage
+  (New/Preparing/Ready/Served/Paid) without walking the pipeline, voids
+  any unpaid generated bill, and frees the table — the guest page resets
+  to a fresh new-user state the moment it is tapped. **Payment alone never
+  resets the guest page.** Cook/waiter/cashier never get this button (the
+  cashier's own Close stays Paid → Closed only). A Paid-not-closed order
+  still counts as Occupied on the floor until it is marked Available.
+- **Guest page — one order only**: the guest sees at most ONE order — the
+  latest open or Paid-not-closed order for their table, shown once in a
+  single order-status block (order no, status, placed time, waiting time,
+  items, subtotal). No history list, no old Paid orders from earlier
+  sessions — those never come back, even after a newer order is closed.
 - **Manager edits (owner + manager only)**: if a customer needs a change,
   the manager can edit an OPEN order from the Orders tab (or from the floor
   table) — add a dish, remove a line, change quantity/size, edit name/notes.

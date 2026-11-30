@@ -104,6 +104,17 @@ export default function Staff({ user, slug, onLogout }) {
   async function dismissNotif(id) { try { await api(`${base}/notifications/${id}/read`, { method: 'PATCH' }); setNotifs(n => n.map(x => x.id === id ? { ...x, is_read: 1 } : x)); } catch {} }
 
   async function setOrderStatus(id, status) { try { await api(`${base}/orders/${id}/status`, { method: 'PATCH', body: JSON.stringify({ status }) }); setMsg(`Order → ${status}`); load(); } catch (e) { setMsg(e.message); } }
+  // "Mark table Available" — the MANAGER OVERRIDE close: the owner/manager
+  // closes the order at ANY stage (New → Paid) without walking the pipeline
+  // and frees the table for the next customer. Payment alone NEVER resets
+  // the guest page — only this button does, and the guest page resets the
+  // moment the order becomes Closed. Cook / waiter / cashier never see this
+  // button (the server rejects them too); the cashier's own Close stays
+  // Paid → Closed only. The confirm is required — it skips the pipeline.
+  async function closeOrder(id, orderNo) {
+    if (!confirm(`Close ${orderNo || 'this order'}? The table will be free for the next customer.`)) return;
+    try { await api(`${base}/orders/${id}/status`, { method: 'PATCH', body: JSON.stringify({ status: 'Closed' }) }); setMsg(`${orderNo || 'Order'} closed — the table is free for the next customer.`); setBillGen(null); load(); } catch (e) { setMsg(e.message); }
+  }
   async function setItemStatus(id, status) { try { await api(`${base}/order-items/${id}/status`, { method: 'PATCH', body: JSON.stringify({ status }) }); load(); } catch (e) { setMsg(e.message); } }
   async function resolveCall(id, status) { try { await api(`${base}/calls/${id}`, { method: 'PATCH', body: JSON.stringify({ status }) }); load(); } catch (e) { setMsg(e.message); } }
   async function toggleDish(d) { try { await api(`${base}/admin/dishes/${d.id}`, { method: 'PATCH', body: JSON.stringify({ available: !d.available }) }); load(); } catch (e) { setMsg(e.message); } }
@@ -120,13 +131,14 @@ export default function Staff({ user, slug, onLogout }) {
   // Record payment = the customer HAS paid. Needs a generated bill first
   // (the server returns 400 "Generate the bill first" otherwise). Records
   // the payment method and the tip, issues the receipt, marks the order Paid.
-  // After payment the order is Closed (Close button) and the table is free
-  // for a new order.
+  // Payment does NOT close the order: the guest keeps seeing their paid
+  // bill until the manager taps ✅ Mark table Available (Bills / Orders /
+  // floor) — that closes the order, frees the table and resets the guest page.
   async function payBill() {
     if (!billGen || billGen.status !== 'generated') { setMsg('Generate the bill first'); return; }
     try {
       const b = await api(`${base}/bills`, { method: 'POST', body: JSON.stringify({ orderId: parseInt(billForm.orderId), paymentMethod: billForm.method, tipAmount: Math.max(0, parseInt(billForm.tipAmt) || 0) }) });
-      setMsg(`Paid ${rs(b.total)} by ${b.method || billForm.method} — receipt ${b.receipt_no}. ${b.points_earned} points earned. Close the order to free the table.`);
+      setMsg(`Paid ${rs(b.total)} by ${b.method || billForm.method} — receipt ${b.receipt_no}. ${b.points_earned} points earned. Tap ✅ Mark table Available to close the order and free the table for the next customer.`);
       setBillGen(b);
       load();
     } catch (e) { setMsg(e.message); }
@@ -311,9 +323,10 @@ export default function Staff({ user, slug, onLogout }) {
             <p>Order {selTable.order.order_no} · <span className={`pill ${selTable.order.status}`}>{selTable.order.status}</span> · {rs(selTable.order.subtotal)}</p>
             {selTable.order.ready_overdue && <p>🔴 <b>Ready {selTable.order.ready_min} min — serve it now!</b></p>}
             {selTable.order.items.map(i => <p key={i.id}>{i.qty}× {i.name}{i.size ? ` (${i.size})` : ''} — {rs(i.price * i.qty)} · {i.status}</p>)}
-            {(() => { const a = nextOrderAction(selTable.order); return a ? <button className="btn" onClick={() => setOrderStatus(selTable.order.id, a.status)}>{a.label}</button> : null; })()}{' '}
+            {(() => { const a = nextOrderAction(selTable.order); return a && !(a.status === 'Closed' && isOwnerManager) ? <button className="btn" onClick={() => setOrderStatus(selTable.order.id, a.status)}>{a.label}</button> : null; })()}{' '}
             {selTable.order.status === 'Served' && <button className="btn" onClick={() => billOrder(selTable.order)}>Bill this table →</button>}{' '}
-            {isOwnerManager && <button className="btn" onClick={() => { openOrderEditor(selTable.order); setTab('orders'); }}>✏️ Edit order</button>}
+            {isOwnerManager && <button className="btn" onClick={() => { openOrderEditor(selTable.order); setTab('orders'); }}>✏️ Edit order</button>}{' '}
+            {isOwnerManager && <button className="btn primary" onClick={() => closeOrder(selTable.order.id, selTable.order.order_no)}>✅ Mark table Available</button>}
           </> : <p>No open order — this table is free for a new order.</p>}
           {(user.role === 'owner' || user.role === 'manager' || user.role === 'waiter') && <div>
             <h3>📝 Take order at this table</h3>
@@ -379,9 +392,9 @@ export default function Staff({ user, slug, onLogout }) {
             {editMsg && <p className="ok">{editMsg}</p>}
             <button className="btn" onClick={() => setEditOrderId(null)}>Close editor</button>
           </div>); })()}
-        {activeOrders.length ? activeOrders.map(o => { const a = nextOrderAction(o); return <p key={o.id}>{o.order_no} · {o.table_code} · <span className={`pill ${o.status}`}>{o.status}</span> · {rs(o.subtotal)} · {new Date(o.created_at).toLocaleString()} · {o.items.map(i => `${i.qty}× ${i.name}`).join(', ')} {a && <button className="btn small" onClick={() => setOrderStatus(o.id, a.status)}>{a.label}</button>} {o.status === 'Served' && <button className="btn small" onClick={() => billOrder(o)}>Bill →</button>} {isOwnerManager && <button className="btn small" onClick={() => openOrderEditor(o)}>✏️ Edit</button>}</p>; }) : <p className="muted">No open orders.</p>}
+        {activeOrders.length ? activeOrders.map(o => { const a = nextOrderAction(o); return <p key={o.id}>{o.order_no} · {o.table_code} · <span className={`pill ${o.status}`}>{o.status}</span> · {rs(o.subtotal)} · {new Date(o.created_at).toLocaleString()} · {o.items.map(i => `${i.qty}× ${i.name}`).join(', ')} {a && !(a.status === 'Closed' && isOwnerManager) && <button className="btn small" onClick={() => setOrderStatus(o.id, a.status)}>{a.label}</button>} {o.status === 'Served' && <button className="btn small" onClick={() => billOrder(o)}>Bill →</button>} {isOwnerManager && <button className="btn small" onClick={() => openOrderEditor(o)}>✏️ Edit</button>} {isOwnerManager && <button className="btn small primary" onClick={() => closeOrder(o.id, o.order_no)}>✅ Mark table Available</button>}</p>; }) : <p className="muted">No open orders.</p>}
         <h3>History — paid / closed / cancelled</h3>
-        {historyOrders.length ? historyOrders.map(o => <p key={o.id}>{o.order_no} · {o.table_code} · <span className={`pill ${o.status}`}>{o.status}</span> · {rs(o.subtotal)} · {new Date(o.created_at).toLocaleString()} · {o.items.map(i => `${i.qty}× ${i.name}`).join(', ')}</p>) : <p className="muted">Nothing in history yet.</p>}
+        {historyOrders.length ? historyOrders.map(o => <p key={o.id}>{o.order_no} · {o.table_code} · <span className={`pill ${o.status}`}>{o.status}</span> · {rs(o.subtotal)} · {new Date(o.created_at).toLocaleString()} · {o.items.map(i => `${i.qty}× ${i.name}`).join(', ')}{o.status === 'Paid' && isOwnerManager && <> <button className="btn small primary" onClick={() => closeOrder(o.id, o.order_no)}>✅ Mark table Available</button></>}</p>) : <p className="muted">Nothing in history yet.</p>}
       </div>}
 
       {tab === 'menu' && <div className="card"><h3>Menu management {!(user.role === 'owner' || user.role === 'manager') && '(admin only to edit)'}</h3>
@@ -421,7 +434,7 @@ export default function Staff({ user, slug, onLogout }) {
           <button className="btn" onClick={generateBill}>🧾 Generate bill</button>
           <p className="muted">Generate bill — creates the bill (items, subtotal, tip, total, split) and tells the waiter and the customer it is ready. No money is taken, no receipt yet, the order stays open.</p>
           <button className="btn primary" onClick={payBill} disabled={!billGen || billGen.status !== 'generated'}>Record payment</button>
-          <p className="muted">Record payment — the customer HAS paid (online in the app, or cash to the waiter). This marks the bill paid, issues the receipt number and marks the order Paid. You can only record a payment after the bill is generated. Then Close the order to free the table.</p>
+          <p className="muted">Record payment — the customer HAS paid (online in the app, or cash to the waiter). This marks the bill paid, issues the receipt number and marks the order Paid. You can only record a payment after the bill is generated. Then tap ✅ Mark table Available (on the paid bill below) to close the order and free the table — payment alone does not reset the guest page.</p>
         </div>
         {billGen && <div className="card receipt" id="bill-preview">
           <h3>Bill — {billGen.order.order_no} · Table {billGen.order.table_code} · {billGen.status === 'paid' ? `✅ Paid — receipt ${billGen.receipt_no}` : '🕐 Generated — unpaid'}</h3>
@@ -432,6 +445,11 @@ export default function Staff({ user, slug, onLogout }) {
             <button className="btn" onClick={emailBillReceipt}>✉️ Email receipt</button>{' '}
             <a className="btn" target="_blank" rel="noreferrer" href={`https://wa.me/?text=${encodeURIComponent(`TableServe — Receipt ${billGen.receipt_no}, Order ${billGen.order.order_no}, Table ${billGen.order.table_code}. Total ${rs(billGen.total)} paid by ${billGen.payment_method}. How was your meal? Rate us here: ${staffReviewLink(billGen.order.table_code)}`)}`}>💬 WhatsApp receipt</a>
             <p className="muted">WhatsApp opens your own WhatsApp to send it — the app does not send messages by itself.</p>
+          </>}
+          {billGen.status === 'paid' && isOwnerManager && <>
+            <hr />
+            <button className="btn primary" onClick={() => closeOrder(billGen.order.id, billGen.order.order_no)}>✅ Mark table Available</button>
+            <p className="muted">The guest still sees their paid bill until you tap this — payment alone does not reset their page. Closing frees the table for the next customer.</p>
           </>}
         </div>}
         {isOwnerManager && billGen && billGen.status === 'generated' && billEdit && <div className="card">
@@ -458,7 +476,7 @@ export default function Staff({ user, slug, onLogout }) {
         {report && <><h3>Daily sales — {report.date}</h3>
           <p>Total sales: <b>{rs(report.total_sales)}</b> · Tips: {rs(report.tips)} · Orders: {report.orders} · Reviews: {report.reviews} (avg {report.avg_stars} ★)</p>
           <p>By method: {Object.entries(report.by_method).map(([m, v]) => `${m}: ${rs(v)}`).join(' · ') || '—'}</p>
-          {report.bills.map(b => <p key={b.id}>{b.receipt_no} · {b.order_no} · {b.table_code} · {rs(b.total)} · {b.payment_method} · {b.split_type}</p>)}
+          {report.bills.map(b => <p key={b.id}>{b.receipt_no} · {b.order_no} · {b.table_code} · {rs(b.total)} · {b.payment_method} · {b.split_type}{b.status === 'paid' && b.order_status === 'Paid' && isOwnerManager && <> <button className="btn small primary" onClick={() => closeOrder(b.order_id, b.order_no)}>✅ Mark table Available</button></>}</p>)}
         </>}
       </div>}
 

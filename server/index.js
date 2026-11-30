@@ -158,7 +158,9 @@ r.post('/orders', (req, res) => {
   // ONE OPEN ORDER PER TABLE: if this table already has an open order
   // (anything except Paid / Cancelled), add the new items to THAT order
   // instead of creating a second one — same order_no, combined items.
-  const existing = db.prepare("SELECT * FROM orders WHERE table_id=? AND status NOT IN ('Paid','Cancelled','Closed') ORDER BY created_at ASC LIMIT 1").get(t.id);
+  // The LATEST open order is the current session (a table can hold a
+  // stale older open order from before this rule — the newest one wins).
+  const existing = db.prepare("SELECT * FROM orders WHERE table_id=? AND status NOT IN ('Paid','Cancelled','Closed') ORDER BY created_at DESC, id DESC LIMIT 1").get(t.id);
   if (existing) {
     const insItem = db.prepare('INSERT INTO order_items (order_id,dish_id,name,price,qty,size,station,notes) VALUES (?,?,?,?,?,?,?,?)');
     for (const l of lines) {
@@ -206,12 +208,17 @@ r.get('/orders/:id', (req, res) => {
 r.get('/table/:code/orders', (req, res) => {
   const t = tableByCode(req.db, req.params.code);
   if (!t) return res.status(404).json({ error: 'Table not found' });
-  // Guests see OPEN orders AND a Paid-but-not-yet-closed order: after
-  // paying, the SAME customer (still sitting there) must still see their
-  // detailed bill. Only Closed/Cancelled orders belong to a previous
-  // customer — once the manager closes the table, a fresh scan sees
-  // nothing. (Staff history is separate.)
-  res.json(req.db.prepare("SELECT * FROM orders WHERE table_id=? AND status NOT IN ('Cancelled','Closed') ORDER BY created_at DESC LIMIT 10").all(t.id).map(o => orderWithItems(req.db, o)));
+  // Guests see ONLY the current session: at most ONE order — the LATEST
+  // order for the table, and only if it is open or Paid-but-not-yet-
+  // closed. Old Paid orders from earlier sessions never come back: if the
+  // latest order is Closed/Cancelled, the table is fresh and NOTHING is
+  // returned — even when an older Paid order is still sitting un-closed
+  // behind it (that is exactly what happened live on Table 07). Ties on
+  // created_at (SQLite stamps whole seconds) break on id, so the newest
+  // order always wins. (Staff history is separate.)
+  const latest = req.db.prepare('SELECT * FROM orders WHERE table_id=? ORDER BY created_at DESC, id DESC LIMIT 1').get(t.id);
+  if (!latest || ['Cancelled', 'Closed'].includes(latest.status)) return res.json([]);
+  res.json([orderWithItems(req.db, latest)]);
 });
 
 // ---------- KDS ----------
@@ -233,13 +240,24 @@ r.patch('/orders/:id/status', auth(['owner', 'manager', 'cook', 'waiter', 'cashi
   // Only the NEXT forward step is allowed (Cancelled from New/Preparing
   // only). Same-status, backwards and skipped steps are 400. Paid is never
   // set here — only the payment flow (POST /bills, from Served, with a
-  // generated bill) marks an order Paid. Closed only from Paid.
+  // generated bill) marks an order Paid. EXCEPTION — MANAGER OVERRIDE:
+  // the owner/manager can Close an order at ANY stage (see managerClose
+  // below) — that is the "Mark table Available" button, and it is the ONLY
+  // thing that frees the table and resets the guest page. Payment alone
+  // never closes or resets anything.
   if (status === 'Paid') return res.status(400).json({ error: 'Orders are marked Paid by recording a payment, not here.' });
   const NEXT = { New: ['Preparing', 'Cancelled'], Preparing: ['Ready', 'Cancelled'], Ready: ['Served'], Served: [], Paid: ['Closed'], Closed: [], Cancelled: [] };
   if (!Object.keys(NEXT).includes(status)) return res.status(400).json({ error: 'Bad status' });
   const o = db.prepare('SELECT * FROM orders WHERE id=?').get(req.params.id);
   if (!o) return res.status(404).json({ error: 'Order not found' });
-  if (!(NEXT[o.status] || []).includes(status)) return res.status(400).json({ error: `Cannot move an order from ${o.status} to ${status}` });
+  // MANAGER OVERRIDE — close anywhere: the owner/manager can close an
+  // order at ANY stage (New/Preparing/Ready/Served/Paid) without walking
+  // the pipeline — e.g. after payment, to free the table for the next
+  // customer. The one-way rule still applies to cook/waiter/cashier and
+  // to every non-close transition. Closing voids any unpaid generated
+  // bill for the order and frees the table (guest page resets on close).
+  const managerClose = status === 'Closed' && ['owner', 'manager'].includes(req.user.role) && ['New', 'Preparing', 'Ready', 'Served', 'Paid'].includes(o.status);
+  if (!managerClose && !(NEXT[o.status] || []).includes(status)) return res.status(400).json({ error: `Cannot move an order from ${o.status} to ${status}` });
   // Who may take each step: cook runs the kitchen (Preparing/Ready), waiter
   // serves the food (Served), cashier closes a paid order (Closed);
   // owner/manager may take any allowed step.
@@ -256,7 +274,10 @@ r.patch('/orders/:id/status', auth(['owner', 'manager', 'cook', 'waiter', 'cashi
   // Closing the table resolves any leftover bill request for it — the bill
   // is done, so the floor must show the table Available for a new order.
   if (status === 'Closed') db.prepare("UPDATE calls SET status='resolved', resolved_at=datetime('now') WHERE table_id=? AND kind='bill' AND status IN ('open','acknowledged')").run(o.table_id);
-  logActivity(db, req.user, 'order_status', `${o.order_no} → ${status}`);
+  // A manager close from an early stage voids any unpaid generated bill
+  // for the order (it no longer matches anything — the table is free).
+  if (managerClose) voidGeneratedBill(db, o.id);
+  logActivity(db, req.user, 'order_status', managerClose ? `${o.order_no} → Closed (manager override from ${o.status})` : `${o.order_no} → ${status}`);
   if (status === 'Ready') {
     // Ready: the CUSTOMER sees the status live, and the WAITER is notified.
     const table = db.prepare('SELECT * FROM tables WHERE id=?').get(o.table_id);
@@ -886,7 +907,7 @@ r.patch('/admin/tables/:id', auth(['owner', 'manager']), (req, res) => {
 r.get('/admin/reviews', auth(['owner', 'manager', 'cashier']), (req, res) => res.json(req.db.prepare('SELECT r.*, t.code table_code FROM reviews r LEFT JOIN tables t ON t.id=r.table_id ORDER BY r.created_at DESC LIMIT 50').all()));
 r.get('/admin/report', auth(['owner', 'manager', 'cashier']), (req, res) => {
   const date = req.query.date || new Date().toISOString().slice(0, 10);
-  const bills = req.db.prepare("SELECT b.*, o.order_no, t.code table_code FROM bills b JOIN orders o ON o.id=b.order_id JOIN tables t ON t.id=o.table_id WHERE date(b.created_at)=? ORDER BY b.created_at").all(date);
+  const bills = req.db.prepare("SELECT b.*, o.order_no, o.status AS order_status, t.code table_code FROM bills b JOIN orders o ON o.id=b.order_id JOIN tables t ON t.id=o.table_id WHERE date(b.created_at)=? ORDER BY b.created_at").all(date);
   const orders = req.db.prepare("SELECT COUNT(*) c, COALESCE(SUM(subtotal),0) s FROM orders WHERE date(created_at)=? AND status != 'Cancelled'").get(date);
   const reviews = req.db.prepare('SELECT COUNT(*) c, COALESCE(AVG(stars),0) avg FROM reviews WHERE date(created_at)=?').get(date);
   res.json({ date, bills, total_sales: bills.reduce((a, b) => a + b.total, 0), tips: bills.reduce((a, b) => a + b.tip, 0), orders: orders.c, orders_subtotal: orders.s, reviews: reviews.c, avg_stars: Math.round(reviews.avg * 10) / 10, by_method: bills.reduce((m, b) => { m[b.payment_method] = (m[b.payment_method] || 0) + b.total; return m; }, {}) });

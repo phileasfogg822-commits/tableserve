@@ -298,7 +298,7 @@ export default function Guest({ code, slug }) {
         <div className="brand"><span className="logo-badge">🍽️</span><b>TableServe</b></div>
       </header>
       <div className="guest-head">
-        <div><h1>{table.name}</h1><p className="muted">{menu.restaurant || 'TableServe'} · Har table par website — no app, no login</p></div>
+        <div><h1>{table.name}</h1></div>
         <div className="guest-head-btns">
           <button className="btn warn" onClick={callWaiter}>🔔 Call Waiter</button>{' '}
           <button className="btn" onClick={askForBill}>🧾 Ask for Bill</button>
@@ -307,14 +307,15 @@ export default function Guest({ code, slug }) {
       {toast && <div className={`toast${toast.err ? ' err' : ''}`} role="status">{toast.msg}</div>}
       {callMsg && <p className="ok">{callMsg}</p>}
       {guestNotifs.filter(n => !dismissedNotifs.includes(n.id)).slice(0, 1).map(n => <p key={n.id} className="ok">🔔 {n.message} <button className="btn small" onClick={() => setDismissedNotifs(d => [...d, n.id])}>Dismiss</button></p>)}
-      <div className="card table-card">
-        <h3>🪑 {table.name} <span className="muted">· Table {code}</span></h3>
-        <p className="muted">🕐 Now: {new Date(now).toLocaleTimeString()} · {menu.restaurant || 'TableServe'} · Customers only — scan with any phone camera app, no app or login needed.</p>
-        {order && (() => { const w = waitInfo(order); return <p><b>Order {order.order_no}</b> — <span className={`pill ${order.status}`}>{order.status}</span> · placed {new Date(order.created_at).toLocaleTimeString()} · {w.done ? `waited ${w.elapsedMin} min` : `waiting ${w.elapsedMin} min · about ${w.etaMin} min left`} · {rs(order.subtotal)}<br />{order.items.map(i => `${i.qty}× ${i.name}`).join(', ')}</p>; })()}
-        {!order && myOrders.length > 0 && (() => { const o = myOrders[0]; const w = waitInfo(o); return <p><b>Order {o.order_no}</b> — <span className={`pill ${o.status}`}>{o.status}</span> · placed {new Date(o.created_at).toLocaleTimeString()} · {w.done ? `waited ${w.elapsedMin} min` : `waiting ${w.elapsedMin} min · about ${w.etaMin} min left`} · {rs(o.subtotal)}<br />{o.items.map(i => `${i.qty}× ${i.name}`).join(', ')}</p>; })()}
-        {!order && !myOrders.length && <p className="muted">No order at this table yet — pick a dish below to start one.</p>}
-      </div>
-      {order && <div className="order-status"><b>Order {order.order_no}</b> — <span className={`pill ${order.status}`}>{order.status}</span> · {rs(order.subtotal)} · {order.items.map(i => `${i.qty}× ${i.name}`).join(', ')}</div>}
+      {/* THE order-status block — the ONLY place the current order is
+          shown on this page. The old table card, the standalone status
+          line and the "Your orders at this table" history list are gone:
+          the guest sees at most ONE order — the latest open or
+          Paid-not-closed order for this table, never old Paid orders.
+          Hidden while the Orders screen is open: that screen shows the
+          same single order, so the order is never rendered twice. */}
+      {order && tab !== 'orders' && (() => { const w = waitInfo(order); return <div className="order-status"><b>Order {order.order_no}</b> — <span className={`pill ${order.status}`}>{order.status}</span> · placed {new Date(order.created_at).toLocaleTimeString()} · {w.done ? `waited ${w.elapsedMin} min` : `waiting ${w.elapsedMin} min · about ${w.etaMin} min left`} · {rs(order.subtotal)}<br />{order.items.map(i => `${i.qty}× ${i.name}`).join(', ')}</div>; })()}
+      {!order && tab !== 'orders' && <p className="muted">No order at this table yet — pick a dish below to start one.</p>}
 
       <section className="hero">
         <span className="hero-pill">● LIVE AT YOUR TABLE</span>
@@ -363,12 +364,13 @@ export default function Guest({ code, slug }) {
           <button className="btn primary big" onClick={placeOrder}>Place order — {rs(cartTotal)}</button>
           <p className="muted">Order goes straight to the kitchen. Staff confirm it with one tap.</p>
         </div>}
-        {myOrders.length > 0 && <div className="card"><h3>Your orders at this table</h3>{myOrders.map(o => { const w = waitInfo(o); return <p key={o.id}>{o.order_no} · <span className={`pill ${o.status}`}>{o.status}</span> · placed {new Date(o.created_at).toLocaleTimeString()} · {w.done ? `waited ${w.elapsedMin} min` : `waiting ${w.elapsedMin} min · about ${w.etaMin} min left`} · {rs(o.subtotal)} · {o.items.map(i => `${i.qty}× ${i.name}`).join(', ')}</p>; })}</div>}
+        {/* No history list: the guest sees only the current order, once,
+            in the order-status block above — never old Paid orders. */}
       </>}
 
       {tab === 'orders' && <div className="card">
-        <h2>📋 Your orders</h2>
-        {myOrders.length ? myOrders.map(o => { const w = waitInfo(o); return <p key={o.id}>{o.order_no} · <span className={`pill ${o.status}`}>{o.status}</span> · placed {new Date(o.created_at).toLocaleTimeString()} · {w.done ? `waited ${w.elapsedMin} min` : `waiting ${w.elapsedMin} min · about ${w.etaMin} min left`} · {rs(o.subtotal)} · {o.items.map(i => `${i.qty}× ${i.name}`).join(', ')}</p>; }) : <p className="muted">No orders at this table yet — pick a dish from the Menu tab.</p>}
+        <h2>📋 Your order</h2>
+        {order ? (() => { const w = waitInfo(order); return <p>{order.order_no} · <span className={`pill ${order.status}`}>{order.status}</span> · placed {new Date(order.created_at).toLocaleTimeString()} · {w.done ? `waited ${w.elapsedMin} min` : `waiting ${w.elapsedMin} min · about ${w.etaMin} min left`} · {rs(order.subtotal)} · {order.items.map(i => `${i.qty}× ${i.name}`).join(', ')}</p>; })() : <p className="muted">No order at this table yet — pick a dish from the Menu tab.</p>}
         <button className="btn primary" onClick={() => setTab('menu')}>Back to menu</button>
       </div>}
 

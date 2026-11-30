@@ -256,7 +256,16 @@ export function floorStatus(db, table) {
   const ackCall = db.prepare("SELECT * FROM calls WHERE table_id=? AND kind='help' AND status='acknowledged' ORDER BY created_at DESC LIMIT 1").get(table.id);
   // A bill request is a separate kind of call: the table asked for the bill.
   const billRequest = db.prepare("SELECT * FROM calls WHERE table_id=? AND kind='bill' AND status IN ('open','acknowledged') ORDER BY created_at DESC LIMIT 1").get(table.id);
-  const order = db.prepare("SELECT * FROM orders WHERE table_id=? AND status NOT IN ('Paid','Cancelled','Closed') ORDER BY created_at DESC LIMIT 1").get(table.id);
+  // The floor's order is the table's LATEST order — and only if it is not
+  // Closed/Cancelled. A Paid-but-not-yet-closed order still occupies the
+  // table: the guest still sees their paid bill until the manager marks
+  // the table Available, so the floor shows Occupied (with the paid order
+  // attached, so the manager can close it from the floor) until then. But
+  // once the latest order is Closed, the table is fresh — an older Paid
+  // order behind it must NOT keep the table Occupied. Ties on created_at
+  // (whole-second stamps) break on id, so the newest order always wins.
+  const latest = db.prepare('SELECT * FROM orders WHERE table_id=? ORDER BY created_at DESC, id DESC LIMIT 1').get(table.id);
+  const order = latest && !['Cancelled', 'Closed'].includes(latest.status) ? latest : null;
   // Table status: Occupied while an open order exists, Available once the
   // order is Closed (or there is no order). A call for help overrides it;
   // a bill request shows as Bill Requested.

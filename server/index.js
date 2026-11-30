@@ -183,7 +183,10 @@ r.post('/orders', (req, res) => {
     notify(db, { audience: 'waiter', tableId: t.id, orderId: existing.id, kind: 'order_placed', message: `📋 ${t.name} added to ${existing.order_no} — ${lines.map(l => `${l.qty}× ${l.name}`).join(', ')} (now ${fmtRs(newSubtotal)})` });
     return res.json({ ...orderWithItems(db, db.prepare('SELECT * FROM orders WHERE id=?').get(existing.id)), merged: true });
   }
-  const n = db.prepare('SELECT COUNT(*) c FROM orders').get().c + 1;
+  // Order numbers come from the HIGHEST existing number, not COUNT(*) —
+  // COUNT collides after old orders are deleted (e.g. live: 4 orders left
+  // but TS-0005 already exists, so COUNT+1 tried TS-0005 again → 500).
+  const n = db.prepare("SELECT COALESCE(MAX(CAST(substr(order_no, 4) AS INTEGER)), 0) m FROM orders").get().m + 1;
   const orderNo = `TS-${String(n).padStart(4, '0')}`;
   const ins = db.prepare('INSERT INTO orders (order_no,table_id,guest_name,status,notes,subtotal) VALUES (?,?,?,?,?,?)');
   const row = ins.run(orderNo, t.id, guestName, 'New', notes, subtotal);
@@ -448,7 +451,7 @@ r.post('/bills', optionalAuth, async (req, res) => {
     }
     db.prepare('UPDATE bills SET tip=?, total=?, split_details=? WHERE id=?').run(newTip, newTotal, JSON.stringify(newSplit), gen.id);
   }
-  const receiptNo = `RC-${String(db.prepare("SELECT COUNT(*) c FROM bills WHERE status='paid'").get().c + 1).padStart(4, '0')}`;
+  const receiptNo = `RC-${String(db.prepare("SELECT COALESCE(MAX(CAST(substr(receipt_no, 4) AS INTEGER)), 0) m FROM bills WHERE status='paid'").get().m + 1).padStart(4, '0')}`; // MAX, not COUNT — same deletion-collision trap as order numbers
   db.prepare("UPDATE bills SET status='paid', payment_method=?, email=?, receipt_no=? WHERE id=?").run(paymentMethod, email, receiptNo, gen.id);
   db.prepare("UPDATE orders SET status='Paid', updated_at=datetime('now') WHERE id=?").run(orderId);
   const bill = billFor(db, orderId);

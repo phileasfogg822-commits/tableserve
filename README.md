@@ -25,12 +25,16 @@ into Spice House (`admin`→owner, `staff`→waiter, `kitchen`→cook).
 - **QR menu** (`/r/spice-house/t/T07`): dishes with photo/emoji, description, spice level
   (Mild/Medium/Hot), size options, price, veg/non-veg, deals. Search + category filter.
   The menu stays flat 2D — tap any dish and it opens as an **interactive 3D dish**
-  (Three.js, built procedurally: rice mound, grill cubes, curry bowl, drink glass,
-  bread, dessert; drag to rotate, pinch/scroll to zoom, auto-rotates, steam on hot
-  dishes; falls back to 2D if WebGL is unavailable).
+  (Three.js, built procedurally with canvas textures: individual rice grains,
+  glossy curry with oil sheen, char-grilled cubes with grill stripes, browned
+  naan, syrup-gloss desserts, condensation on drinks; irregular displaced
+  geometry, real lathe bowls/plates, wooden table + placemat, warm key light
+  with ACES tone mapping; drag to rotate, pinch/scroll to zoom, auto-rotates,
+  soft steam on hot dishes; falls back to 2D if WebGL is unavailable).
 - **MenuLink-style orange theme**: primary orange #f97316 / #ff6a00, white background,
   dark navy text, orange hero card ("Find the best food around you"), pill filter
-  chips, stat cards, orange logo + Cart + Login header, and a bottom nav
+  chips, stat cards, orange logo + Cart header (no Login on the guest page —
+  staff login is direct-URL only, `/r/<slug>/staff`), and a bottom nav
   (Home / Orders / Cart / Profile) on the guest view. Same orange theme on staff views.
 - **Self-order**: cart → order goes straight to the kitchen; staff confirm in one tap.
 - **KDS**: live orders grouped by station — Grill / Fry / Bar — with elapsed timers.

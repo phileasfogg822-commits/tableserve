@@ -8,7 +8,9 @@ const METHODS = ['Cash', 'Bank Transfer', 'Card', 'Google Pay', 'EasyPaisa', 'Ja
 
 export default function Guest({ code, slug }) {
   const base = slug ? `/api/r/${slug}` : '/api';
-  const staffPath = slug ? `/r/${slug}/staff` : '/staff';
+  // No staff/login link anywhere on the guest page: customers scanning a QR
+  // must never see a login. Staff login stays reachable ONLY by direct URL
+  // (/r/<slug>/staff) — that route is untouched.
   const privacyPath = slug ? `/r/${slug}/privacy` : '/privacy';
   const [table, setTable] = useState(null);
   const [menu, setMenu] = useState({ categories: [], dishes: [] });
@@ -136,7 +138,6 @@ export default function Guest({ code, slug }) {
         <div className="brand"><span className="logo-badge">🍽️</span><b>TableServe</b></div>
         <div className="header-actions">
           <button className="cart-btn" onClick={() => { setTab('menu'); setTimeout(() => document.getElementById('cart')?.scrollIntoView({ behavior: 'smooth' }), 50); }}>Cart <span className="cart-count">{cartCount}</span></button>
-          <a className="btn primary login-btn" href={staffPath}>Login</a>
         </div>
       </header>
       <div className="guest-head">

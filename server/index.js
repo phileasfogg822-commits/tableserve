@@ -1,0 +1,576 @@
+// TableServe v2 — multi-tenant cloud core.
+// One SQLite file per restaurant (data/restaurants/<slug>.db); a tiny central
+// registry (data/registry.db) holds only slug/name/status. Every API call is
+// scoped by restaurant slug: /api/r/:slug/...  Legacy /api/... routes still
+// work and default to Spice House, so old QR codes keep working.
+import express from 'express';
+import path from 'node:path';
+import fs from 'node:fs';
+import jwt from 'jsonwebtoken';
+import bcrypt from 'bcryptjs';
+import QRCode from 'qrcode';
+import nodemailer from 'nodemailer';
+import {
+  ensureBoot, openTenant, getRestaurant, listRestaurants, createRestaurant,
+  platformUser, normalizeRole, ROLES, tableByCode, getSetting, setSetting,
+  dishRow, orderWithItems, floorStatus, waiterTableIds, logActivity, fmtRs,
+} from './db.js';
+
+ensureBoot();
+
+const app = express();
+const PORT = process.env.PORT || 8110;
+const JWT_SECRET = process.env.JWT_SECRET || 'tableserve-dev-secret-change-me';
+app.use(express.json({ limit: '1mb' }));
+
+const nowIso = () => new Date().toISOString();
+const elapsedMin = (iso) => Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 60000));
+const baseUrl = (req) => (process.env.PUBLIC_BASE_URL || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
+
+// ---------- tenant resolution ----------
+function tenantMiddleware(req, res, next) {
+  const slug = (req.params.slug || 'spice-house').toLowerCase();
+  try { req.db = openTenant(slug); req.slug = slug; next(); }
+  catch { return res.status(404).json({ error: 'Restaurant not found' }); }
+}
+
+// ---------- auth ----------
+function auth(roles = []) {
+  return (req, res, next) => {
+    const h = req.headers.authorization || '';
+    const token = h.startsWith('Bearer ') ? h.slice(7) : null;
+    if (!token) return res.status(401).json({ error: 'Login required' });
+    try {
+      const p = jwt.verify(token, JWT_SECRET);
+      const role = normalizeRole(p.role);
+      // A token is bound to its restaurant: it cannot be replayed at another one.
+      const tokenSlug = (p.slug || 'spice-house').toLowerCase();
+      if (tokenSlug !== req.slug) return res.status(403).json({ error: 'This login belongs to a different restaurant' });
+      if (roles.length && !roles.includes(role)) return res.status(403).json({ error: 'Role not allowed' });
+      req.user = { ...p, role };
+      next();
+    } catch { return res.status(401).json({ error: 'Invalid session' }); }
+  };
+}
+// Optional auth: guests may call without a token; if a token IS sent it is checked.
+function optionalAuth(req, res, next) {
+  const h = req.headers.authorization || '';
+  const token = h.startsWith('Bearer ') ? h.slice(7) : null;
+  if (!token) return next();
+  try {
+    const p = jwt.verify(token, JWT_SECRET);
+    req.user = { ...p, role: normalizeRole(p.role) };
+    next();
+  } catch { return res.status(401).json({ error: 'Invalid session' }); }
+}
+function platformAuth(req, res, next) {
+  const h = req.headers.authorization || '';
+  const token = h.startsWith('Bearer ') ? h.slice(7) : null;
+  if (!token) return res.status(401).json({ error: 'Login required' });
+  try {
+    const p = jwt.verify(token, JWT_SECRET);
+    if (p.platform !== true) return res.status(403).json({ error: 'Platform admin only' });
+    req.platformUser = p; next();
+  } catch { return res.status(401).json({ error: 'Invalid session' }); }
+}
+
+// ---------- GDPR: privacy notice (per restaurant) ----------
+function privacyNotice(db, slug) {
+  const name = getSetting(db, 'restaurant_name', 'TableServe Restaurant');
+  return {
+    restaurant: name, slug,
+    controller: `${name} — the restaurant you are ordering from. The restaurant is the data controller for your order; TableServe is the software it runs on.`,
+    hosting: 'Data is stored on TableServe servers on a VPS in Kuala Lumpur, Malaysia (Hostinger). Your data does not leave that server except for an e-receipt email you ask for, which goes to the email address you give.',
+    what_we_collect: [
+      'Table code and the dishes you order, so the kitchen can cook them and staff can bill your table.',
+      'An optional name and kitchen notes, only if you type them.',
+      'An optional email address, only if you ask for an e-receipt.',
+      'A star rating and optional comment, only if you leave a review (your name is never published with it).',
+    ],
+    what_we_do_not_collect: 'No guest account, no phone number, no location, no payment card details (payments are recorded by method only — Cash, Bank Transfer, Card, Google Pay, EasyPaisa, JazzCash). No trackers, no analytics, no advertising cookies, no third-party fonts or requests in the guest flow.',
+    why: 'To take your order, cook it, bill your table and, if you ask, email your receipt.',
+    retention: 'Orders and bills are kept for up to 24 months for accounting, then deleted. Reviews are kept until you ask for them to be removed. Wi-Fi and rewards data is per-table, not per-person.',
+    your_rights: 'Ask any member of staff (or the restaurant owner) for a copy of your data or for it to be deleted — the owner can export or erase a table’s data from the staff screen (Privacy / GDPR). You can also simply not give a name or email: ordering works without either.',
+    consent_review: 'Leaving a review is optional. By ticking the box on the review form you agree your star rating and comment may be shown to restaurant staff.',
+    contact: 'Speak to the restaurant manager on site, or the restaurant owner, for any privacy question.',
+  };
+}
+
+// ---------- platform / registry routes (before the tenant router) ----------
+app.get('/api/health', (req, res) => res.json({ ok: true, restaurants: listRestaurants().map(r => r.slug), time: nowIso() }));
+app.get('/api/restaurants', (req, res) => res.json(listRestaurants()));
+app.post('/api/platform/login', (req, res) => {
+  const { username, password } = req.body || {};
+  const u = platformUser(username);
+  if (!u || !bcrypt.compareSync(password || '', u.password_hash)) return res.status(401).json({ error: 'Invalid username or password' });
+  const token = jwt.sign({ username: u.username, platform: true, role: 'platform_admin' }, JWT_SECRET, { expiresIn: '12h' });
+  res.json({ token, user: { username: u.username, role: 'platform_admin' } });
+});
+app.post('/api/restaurants', platformAuth, (req, res) => {
+  try {
+    const r = createRestaurant(req.body?.slug, req.body?.name);
+    res.status(201).json(r);
+  } catch (e) { res.status(400).json({ error: e.message }); }
+});
+
+// ---------- tenant router (all restaurant-scoped routes) ----------
+const r = express.Router({ mergeParams: true });
+
+r.get('/health', (req, res) => res.json({ ok: true, restaurant: getSetting(req.db, 'restaurant_name'), slug: req.slug, time: nowIso() }));
+r.get('/privacy', (req, res) => res.json(privacyNotice(req.db, req.slug)));
+r.get('/menu', (req, res) => {
+  const rows = req.db.prepare('SELECT * FROM dishes WHERE available=1 ORDER BY category, id').all().map(dishRow);
+  res.json({ restaurant: getSetting(req.db, 'restaurant_name'), slug: req.slug, categories: [...new Set(rows.map(d => d.category))], dishes: rows });
+});
+r.get('/table/:code', (req, res) => {
+  const t = tableByCode(req.db, req.params.code);
+  if (!t) return res.status(404).json({ error: 'Table not found' });
+  const points = req.db.prepare('SELECT COALESCE(SUM(points),0) s FROM points WHERE table_id=?').get(t.id).s;
+  res.json({ ...t, points, wifi_ssid: getSetting(req.db, 'wifi_ssid'), wifi_password: getSetting(req.db, 'wifi_password'), restaurant: getSetting(req.db, 'restaurant_name'), slug: req.slug });
+});
+r.get('/table/:code/qr', async (req, res) => {
+  const t = tableByCode(req.db, req.params.code);
+  if (!t) return res.status(404).json({ error: 'Table not found' });
+  const url = `${baseUrl(req)}/r/${req.slug}/t/${t.code}`;
+  const dataUrl = await QRCode.toDataURL(url, { width: 400, margin: 1 });
+  res.json({ table: t.code, url, qr: dataUrl, slug: req.slug });
+});
+
+// ---------- orders (guest) ----------
+r.post('/orders', (req, res) => {
+  const db = req.db;
+  const { tableCode, items, guestName = '', notes = '' } = req.body || {};
+  const t = tableByCode(db, tableCode || '');
+  if (!t) return res.status(400).json({ error: 'Unknown table code' });
+  if (!Array.isArray(items) || !items.length) return res.status(400).json({ error: 'Cart is empty' });
+  let subtotal = 0; const lines = [];
+  for (const it of items) {
+    const d = db.prepare('SELECT * FROM dishes WHERE id=? AND available=1').get(it.dishId);
+    if (!d) return res.status(400).json({ error: `Dish ${it.dishId} unavailable` });
+    const sizes = JSON.parse(d.sizes || '[]');
+    const size = sizes.find(s => s.label === it.size) || sizes[0] || { label: '', add: 0 };
+    const price = d.price + (size.add || 0);
+    const qty = Math.max(1, Math.min(20, parseInt(it.qty) || 1));
+    subtotal += price * qty;
+    lines.push({ dish_id: d.id, name: d.name, price, qty, size: size.label, station: d.station, notes: it.notes || '' });
+  }
+  const n = db.prepare('SELECT COUNT(*) c FROM orders').get().c + 1;
+  const orderNo = `TS-${String(n).padStart(4, '0')}`;
+  const ins = db.prepare('INSERT INTO orders (order_no,table_id,guest_name,status,notes,subtotal) VALUES (?,?,?,?,?,?)');
+  const row = ins.run(orderNo, t.id, guestName, 'New', notes, subtotal);
+  const insItem = db.prepare('INSERT INTO order_items (order_id,dish_id,name,price,qty,size,station,notes) VALUES (?,?,?,?,?,?,?,?)');
+  for (const l of lines) insItem.run(row.lastInsertRowid, l.dish_id, l.name, l.price, l.qty, l.size, l.station, l.notes);
+  res.status(201).json(orderWithItems(db, db.prepare('SELECT * FROM orders WHERE id=?').get(row.lastInsertRowid)));
+});
+r.get('/orders/:id', (req, res) => {
+  const o = req.db.prepare('SELECT * FROM orders WHERE id=?').get(req.params.id);
+  if (!o) return res.status(404).json({ error: 'Order not found' });
+  res.json(orderWithItems(req.db, o));
+});
+r.get('/table/:code/orders', (req, res) => {
+  const t = tableByCode(req.db, req.params.code);
+  if (!t) return res.status(404).json({ error: 'Table not found' });
+  res.json(req.db.prepare('SELECT * FROM orders WHERE table_id=? ORDER BY created_at DESC LIMIT 10').all(t.id).map(o => orderWithItems(req.db, o)));
+});
+
+// ---------- KDS ----------
+r.get('/kds', auth(['owner', 'manager', 'cook']), (req, res) => {
+  const db = req.db;
+  const orders = db.prepare("SELECT * FROM orders WHERE status IN ('New','Preparing','Ready') ORDER BY created_at ASC").all().map(o => {
+    const w = orderWithItems(db, o);
+    return { ...w, elapsed_min: elapsedMin(o.created_at), ageing: elapsedMin(o.created_at) > 15 };
+  });
+  const byStation = { Grill: [], Fry: [], Bar: [] };
+  for (const o of orders) for (const it of o.items) (byStation[it.station] || (byStation[it.station] = [])).push({ ...it, order_no: o.order_no, order_id: o.id, table_code: o.table_code, order_status: o.status, elapsed_min: o.elapsed_min, ageing: o.ageing });
+  res.json({ stations: byStation, orders });
+});
+r.patch('/orders/:id/status', auth(['owner', 'manager', 'cook', 'waiter']), (req, res) => {
+  const db = req.db;
+  const { status } = req.body || {};
+  if (!['New', 'Preparing', 'Ready', 'Served', 'Paid', 'Cancelled'].includes(status)) return res.status(400).json({ error: 'Bad status' });
+  const o = db.prepare('SELECT * FROM orders WHERE id=?').get(req.params.id);
+  if (!o) return res.status(404).json({ error: 'Order not found' });
+  if (req.user.role === 'waiter') {
+    const ids = waiterTableIds(db, req.user);
+    if (ids && !ids.includes(o.table_id)) return res.status(403).json({ error: 'That table is not yours' });
+  }
+  db.prepare("UPDATE orders SET status=?, updated_at=datetime('now') WHERE id=?").run(status, o.id);
+  if (status === 'Ready' || status === 'Served') db.prepare('UPDATE order_items SET status=? WHERE order_id=?').run(status, o.id);
+  logActivity(db, req.user, 'order_status', `${o.order_no} → ${status}`);
+  res.json(orderWithItems(db, db.prepare('SELECT * FROM orders WHERE id=?').get(o.id)));
+});
+r.patch('/order-items/:id/status', auth(['owner', 'manager', 'cook']), (req, res) => {
+  const { status } = req.body || {};
+  if (!['New', 'Preparing', 'Ready', 'Served'].includes(status)) return res.status(400).json({ error: 'Bad status' });
+  const it = req.db.prepare('SELECT * FROM order_items WHERE id=?').get(req.params.id);
+  if (!it) return res.status(404).json({ error: 'Item not found' });
+  req.db.prepare('UPDATE order_items SET status=? WHERE id=?').run(status, it.id);
+  logActivity(req.db, req.user, 'item_status', `item ${it.id} → ${status}`);
+  res.json({ ok: true });
+});
+
+// ---------- call waiter ----------
+r.post('/calls', (req, res) => {
+  const t = tableByCode(req.db, req.body?.tableCode || '');
+  if (!t) return res.status(400).json({ error: 'Unknown table' });
+  const existing = req.db.prepare("SELECT * FROM calls WHERE table_id=? AND status='open'").get(t.id);
+  if (existing) return res.json(existing);
+  const row = req.db.prepare('INSERT INTO calls (table_id) VALUES (?)').run(t.id);
+  res.status(201).json(req.db.prepare('SELECT * FROM calls WHERE id=?').get(row.lastInsertRowid));
+});
+r.get('/calls', auth(['owner', 'manager', 'waiter']), (req, res) => {
+  const db = req.db;
+  const ids = waiterTableIds(db, req.user);
+  const rows = ids
+    ? db.prepare(`SELECT c.*, t.code table_code, t.name table_name FROM calls c JOIN tables t ON t.id=c.table_id WHERE c.status IN ('open','acknowledged') AND c.table_id IN (${ids.map(() => '?').join(',')}) ORDER BY c.created_at DESC`).all(...ids)
+    : db.prepare("SELECT c.*, t.code table_code, t.name table_name FROM calls c JOIN tables t ON t.id=c.table_id WHERE c.status IN ('open','acknowledged') ORDER BY c.created_at DESC").all();
+  res.json(rows);
+});
+r.patch('/calls/:id', auth(['owner', 'manager', 'waiter']), (req, res) => {
+  const { status } = req.body || {};
+  if (!['acknowledged', 'resolved'].includes(status)) return res.status(400).json({ error: 'Bad status' });
+  const call = req.db.prepare('SELECT * FROM calls WHERE id=?').get(req.params.id);
+  if (!call) return res.status(404).json({ error: 'Call not found' });
+  if (req.user.role === 'waiter') {
+    const ids = waiterTableIds(req.db, req.user);
+    if (ids && !ids.includes(call.table_id)) return res.status(403).json({ error: 'That table is not yours' });
+  }
+  req.db.prepare("UPDATE calls SET status=?, resolved_at=CASE WHEN ?= 'resolved' THEN datetime('now') ELSE resolved_at END WHERE id=?").run(status, status, req.params.id);
+  logActivity(req.db, req.user, 'call_' + status, `call ${req.params.id}`);
+  res.json({ ok: true });
+});
+
+// ---------- floor & orders list ----------
+r.get('/floor', auth(['owner', 'manager', 'waiter', 'cashier']), (req, res) => {
+  const db = req.db;
+  const ids = waiterTableIds(db, req.user);
+  let tables = db.prepare('SELECT * FROM tables WHERE active=1 ORDER BY pos_y, pos_x').all();
+  if (ids) tables = tables.filter(t => ids.includes(t.id));
+  res.json(tables.map(t => ({ ...t, ...floorStatus(db, t) })));
+});
+r.get('/orders', auth(['owner', 'manager', 'waiter', 'cashier']), (req, res) => {
+  const db = req.db;
+  const ids = waiterTableIds(db, req.user);
+  const rows = ids
+    ? db.prepare(`SELECT * FROM orders WHERE table_id IN (${ids.map(() => '?').join(',')}) ORDER BY created_at DESC LIMIT 50`).all(...ids)
+    : db.prepare('SELECT * FROM orders ORDER BY created_at DESC LIMIT 50').all();
+  res.json(rows.map(o => orderWithItems(db, o)));
+});
+
+// ---------- billing / receipt / review ----------
+function billFor(db, orderId) {
+  const b = db.prepare('SELECT * FROM bills WHERE order_id=? ORDER BY id DESC LIMIT 1').get(orderId);
+  if (!b) return null;
+  const order = orderWithItems(db, db.prepare('SELECT * FROM orders WHERE id=?').get(orderId));
+  return { ...b, split_details: JSON.parse(b.split_details || '[]'), order };
+}
+function receiptText(db, b) {
+  const lines = [`${getSetting(db, 'restaurant_name')}`, `Receipt ${b.receipt_no} — Order ${b.order.order_no}`, `Table ${b.order.table_code} — ${new Date(b.created_at).toLocaleString('en-PK')}`, ''];
+  for (const it of b.order.items) lines.push(`${it.qty} x ${it.name}${it.size ? ' (' + it.size + ')' : ''} — ${fmtRs(it.price * it.qty)}`);
+  lines.push('', `Subtotal: ${fmtRs(b.subtotal)}`, `Tip: ${fmtRs(b.tip)}`, `Total: ${fmtRs(b.total)}`, `Payment: ${b.payment_method}`, `Split: ${b.split_type} (${b.people} ${b.people === 1 ? 'person' : 'people'})`);
+  return lines.join('\n');
+}
+r.post('/bills', optionalAuth, async (req, res) => {
+  const db = req.db;
+  // Cooks never touch money. A logged-in waiter may only bill their own tables.
+  if (req.user?.role === 'cook') return res.status(403).json({ error: 'Role not allowed' });
+  const { orderId, splitType = 'equal', people = 1, assignments = [], customAmounts = [], tipPct = 0, tipAmount = null, paymentMethod, email = '' } = req.body || {};
+  const METHODS = ['Cash', 'Bank Transfer', 'Card', 'Google Pay', 'EasyPaisa', 'JazzCash'];
+  if (!METHODS.includes(paymentMethod)) return res.status(400).json({ error: 'Payment method must be one of: ' + METHODS.join(', ') });
+  const order = db.prepare('SELECT * FROM orders WHERE id=?').get(orderId);
+  if (!order) return res.status(404).json({ error: 'Order not found' });
+  if (order.status === 'Paid') return res.status(400).json({ error: 'Order already paid' });
+  if (req.user?.role === 'waiter') {
+    const ids = waiterTableIds(db, req.user);
+    if (ids && !ids.includes(order.table_id)) return res.status(403).json({ error: 'That table is not yours' });
+  }
+  const subtotal = order.subtotal;
+  const tip = tipAmount != null ? Math.max(0, parseInt(tipAmount) || 0) : Math.round(subtotal * (parseFloat(tipPct) || 0) / 100);
+  const total = subtotal + tip;
+  const nPeople = Math.max(1, parseInt(people) || 1);
+  let splitDetails = [];
+  if (splitType === 'equal') { const base = Math.floor(total / nPeople); splitDetails = Array.from({ length: nPeople }, (_, i) => ({ person: i + 1, amount: i === nPeople - 1 ? total - base * (nPeople - 1) : base })); }
+  else if (splitType === 'by-item') {
+    const items = db.prepare('SELECT * FROM order_items WHERE order_id=?').all(orderId);
+    const per = Array.from({ length: nPeople }, () => 0);
+    for (const a of assignments) { const it = items.find(x => x.id === a.itemId); if (it && a.person >= 1 && a.person <= nPeople) per[a.person - 1] += it.price * it.qty; }
+    const assigned = per.reduce((a, b) => a + b, 0);
+    if (assigned === 0) { const base = Math.floor(total / nPeople); splitDetails = Array.from({ length: nPeople }, (_, i) => ({ person: i + 1, amount: i === nPeople - 1 ? total - base * (nPeople - 1) : base })); }
+    else splitDetails = per.map((amt, i) => ({ person: i + 1, amount: amt + Math.round(tip * amt / assigned) }));
+  } else if (splitType === 'custom') {
+    const amounts = (customAmounts || []).map(v => Math.max(0, parseInt(v) || 0));
+    while (amounts.length < nPeople) amounts.push(0);
+    const sum = amounts.reduce((a, b) => a + b, 0);
+    if (sum !== total) return res.status(400).json({ error: `Custom amounts must add up to ${fmtRs(total)} (got ${fmtRs(sum)})` });
+    splitDetails = amounts.map((amount, i) => ({ person: i + 1, amount }));
+  } else return res.status(400).json({ error: 'Bad split type' });
+  const receiptNo = `RC-${String(db.prepare('SELECT COUNT(*) c FROM bills').get().c + 1).padStart(4, '0')}`;
+  db.prepare('INSERT INTO bills (order_id,receipt_no,split_type,people,split_details,subtotal,tip,total,payment_method,email) VALUES (?,?,?,?,?,?,?,?,?,?)')
+    .run(orderId, receiptNo, splitType, nPeople, JSON.stringify(splitDetails), subtotal, tip, total, paymentMethod, email);
+  db.prepare("UPDATE orders SET status='Paid', updated_at=datetime('now') WHERE id=?").run(orderId);
+  const pts = Math.floor(total / 100) * parseInt(getSetting(db, 'points_per_100', '1'));
+  if (pts > 0) db.prepare('INSERT INTO points (table_id,order_id,points) VALUES (?,?,?)').run(order.table_id, orderId, pts);
+  const bill = billFor(db, orderId);
+  logActivity(db, req.user, 'bill_paid', `${receiptNo} ${fmtRs(total)} by ${paymentMethod}`);
+  let emailSent = false, emailError = null;
+  if (email && process.env.SMTP_HOST) {
+    try {
+      const t = nodemailer.createTransport({ host: process.env.SMTP_HOST, port: parseInt(process.env.SMTP_PORT || '587'), secure: parseInt(process.env.SMTP_PORT || '587') === 465, auth: process.env.SMTP_USER ? { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS } : undefined });
+      await t.sendMail({ from: process.env.SMTP_FROM || 'TableServe <noreply@example.com>', to: email, subject: `Your receipt ${receiptNo} — ${getSetting(db, 'restaurant_name')}`, text: receiptText(db, bill) });
+      emailSent = true;
+    } catch (e) { emailError = String(e.message || e); }
+  } else if (email && !process.env.SMTP_HOST) emailError = 'SMTP not configured — receipt is available on screen / download instead.';
+  res.status(201).json({ ...bill, points_earned: pts, email_sent: emailSent, email_error: emailError });
+});
+r.get('/receipt/:id', (req, res) => {
+  const b = req.db.prepare('SELECT * FROM bills WHERE id=?').get(req.params.id) || req.db.prepare('SELECT * FROM bills WHERE receipt_no=?').get(req.params.id);
+  if (!b) return res.status(404).json({ error: 'Receipt not found' });
+  res.json(billFor(req.db, b.order_id));
+});
+r.post('/reviews', (req, res) => {
+  const { orderId, stars, comment = '' } = req.body || {};
+  const s = parseInt(stars);
+  if (!(s >= 1 && s <= 5)) return res.status(400).json({ error: 'Stars must be 1–5' });
+  const order = orderId ? req.db.prepare('SELECT * FROM orders WHERE id=?').get(orderId) : null;
+  const row = req.db.prepare('INSERT INTO reviews (order_id,table_id,stars,comment) VALUES (?,?,?,?)').run(orderId || null, order?.table_id || null, s, comment);
+  res.status(201).json(req.db.prepare('SELECT * FROM reviews WHERE id=?').get(row.lastInsertRowid));
+});
+
+// ---------- Guest Zone: games ----------
+function botMove(board) {
+  const empty = board.map((v, i) => v === '' ? i : -1).filter(i => i >= 0);
+  if (!empty.length) return board;
+  const lines = [[0, 1, 2], [3, 4, 5], [6, 7, 8], [0, 3, 6], [1, 4, 7], [2, 5, 8], [0, 4, 8], [2, 4, 6]];
+  const pick = (mark) => { for (const [a, b, c] of lines) { const l = [board[a], board[b], board[c]]; if (l.filter(x => x === mark).length === 2 && l.includes('')) return [a, b, c][l.indexOf('')]; } return -1; };
+  let i = pick('O'); if (i < 0) i = pick('X'); if (i < 0) i = empty[Math.floor(Math.random() * empty.length)];
+  board[i] = 'O'; return board;
+}
+function winnerOf(board) {
+  const lines = [[0, 1, 2], [3, 4, 5], [6, 7, 8], [0, 3, 6], [1, 4, 7], [2, 5, 8], [0, 4, 8], [2, 4, 6]];
+  for (const [a, b, c] of lines) if (board[a] && board[a] === board[b] && board[a] === board[c]) return board[a];
+  return board.every(v => v) ? 'draw' : '';
+}
+function gameJson(db, id) {
+  const g = db.prepare('SELECT * FROM games WHERE id=?').get(id);
+  if (!g) return null;
+  const a = db.prepare('SELECT code FROM tables WHERE id=?').get(g.table_a_id);
+  const b = g.table_b_id ? db.prepare('SELECT code FROM tables WHERE id=?').get(g.table_b_id) : null;
+  return { ...g, board: JSON.parse(g.board), table_a: a?.code, table_b: b?.code };
+}
+r.post('/games', (req, res) => {
+  const t = tableByCode(req.db, req.body?.tableCode || '');
+  if (!t) return res.status(400).json({ error: 'Unknown table' });
+  const waiting = req.db.prepare("SELECT * FROM games WHERE status='waiting' AND table_a_id != ? ORDER BY created_at ASC LIMIT 1").get(t.id);
+  if (waiting) {
+    req.db.prepare("UPDATE games SET table_b_id=?, status='playing' WHERE id=?").run(t.id, waiting.id);
+    return res.json(gameJson(req.db, waiting.id));
+  }
+  const code = 'G' + Math.random().toString(36).slice(2, 7).toUpperCase();
+  const row = req.db.prepare('INSERT INTO games (code,table_a_id) VALUES (?,?)').run(code, t.id);
+  res.status(201).json(gameJson(req.db, row.lastInsertRowid));
+});
+r.get('/games/:id', (req, res) => { const g = gameJson(req.db, req.params.id); if (!g) return res.status(404).json({ error: 'Game not found' }); res.json(g); });
+r.post('/games/:id/move', (req, res) => {
+  const g = req.db.prepare('SELECT * FROM games WHERE id=?').get(req.params.id);
+  if (!g) return res.status(404).json({ error: 'Game not found' });
+  const { index, mark, vsBot } = req.body || {};
+  let board = JSON.parse(g.board);
+  if (g.status === 'waiting' && vsBot) { req.db.prepare("UPDATE games SET status='playing', table_b_id=NULL WHERE id=?").run(g.id); }
+  if (g.status === 'done') return res.json(gameJson(req.db, g.id));
+  if (board[index] !== '' || !['X', 'O'].includes(mark)) return res.status(400).json({ error: 'Invalid move' });
+  board[index] = mark;
+  let winner = winnerOf(board);
+  if (!winner && !g.table_b_id && mark === 'X') { board = botMove(board); winner = winnerOf(board); }
+  const status = winner ? 'done' : 'playing';
+  req.db.prepare('UPDATE games SET board=?, turn=?, status=?, winner=? WHERE id=?').run(JSON.stringify(board), mark === 'X' ? 'O' : 'X', status, winner, g.id);
+  res.json(gameJson(req.db, g.id));
+});
+
+// ---------- auth (per restaurant) ----------
+r.post('/auth/login', (req, res) => {
+  const { username, password } = req.body || {};
+  const u = req.db.prepare('SELECT * FROM users WHERE username=?').get(String(username || '').toLowerCase());
+  if (!u || !bcrypt.compareSync(password || '', u.password_hash)) return res.status(401).json({ error: 'Invalid username or password' });
+  const role = normalizeRole(u.role);
+  const token = jwt.sign({ id: u.id, username: u.username, role, name: u.name, slug: req.slug }, JWT_SECRET, { expiresIn: '12h' });
+  logActivity(req.db, { username: u.username, role }, 'login', `${u.username} logged in`);
+  res.json({ token, user: { username: u.username, role, name: u.name, slug: req.slug } });
+});
+r.get('/auth/me', auth(), (req, res) => res.json({ user: req.user }));
+
+// ---------- admin: menu & tables (owner + manager) ----------
+r.get('/admin/dishes', auth(['owner', 'manager']), (req, res) => res.json(req.db.prepare('SELECT * FROM dishes ORDER BY category, id').all().map(dishRow)));
+r.post('/admin/dishes', auth(['owner', 'manager']), (req, res) => {
+  const d = req.body || {};
+  if (!d.name || !d.price) return res.status(400).json({ error: 'Name and price required' });
+  const row = req.db.prepare('INSERT INTO dishes (name,description,price,category,spice,veg,station,sizes,emoji,deal,available) VALUES (?,?,?,?,?,?,?,?,?,?,?)')
+    .run(d.name, d.description || '', parseInt(d.price), d.category || 'Main', d.spice || 'Mild', d.veg ? 1 : 0, d.station || 'Fry', JSON.stringify(d.sizes || [{ label: 'Regular', add: 0 }]), d.emoji || '🍽️', d.deal || '', d.available === false ? 0 : 1);
+  logActivity(req.db, req.user, 'dish_add', d.name);
+  res.status(201).json(dishRow(req.db.prepare('SELECT * FROM dishes WHERE id=?').get(row.lastInsertRowid)));
+});
+r.patch('/admin/dishes/:id', auth(['owner', 'manager']), (req, res) => {
+  const d = req.db.prepare('SELECT * FROM dishes WHERE id=?').get(req.params.id);
+  if (!d) return res.status(404).json({ error: 'Dish not found' });
+  const b = req.body || {};
+  const upd = { name: b.name ?? d.name, description: b.description ?? d.description, price: b.price != null ? parseInt(b.price) : d.price, category: b.category ?? d.category, spice: b.spice ?? d.spice, veg: b.veg != null ? (b.veg ? 1 : 0) : d.veg, station: b.station ?? d.station, sizes: b.sizes ? JSON.stringify(b.sizes) : d.sizes, emoji: b.emoji ?? d.emoji, deal: b.deal ?? d.deal, available: b.available != null ? (b.available ? 1 : 0) : d.available };
+  req.db.prepare('UPDATE dishes SET name=?,description=?,price=?,category=?,spice=?,veg=?,station=?,sizes=?,emoji=?,deal=?,available=? WHERE id=?').run(...Object.values(upd), d.id);
+  logActivity(req.db, req.user, 'dish_edit', d.name);
+  res.json(dishRow(req.db.prepare('SELECT * FROM dishes WHERE id=?').get(d.id)));
+});
+r.delete('/admin/dishes/:id', auth(['owner', 'manager']), (req, res) => {
+  const d = req.db.prepare('SELECT * FROM dishes WHERE id=?').get(req.params.id);
+  req.db.prepare('DELETE FROM dishes WHERE id=?').run(req.params.id);
+  logActivity(req.db, req.user, 'dish_delete', d?.name || req.params.id);
+  res.json({ ok: true });
+});
+r.get('/admin/tables', auth(['owner', 'manager']), (req, res) => res.json(req.db.prepare('SELECT * FROM tables ORDER BY code').all()));
+r.post('/admin/tables', auth(['owner', 'manager']), (req, res) => {
+  const { code, name, seats = 4, pos_x = 0, pos_y = 0, assigned_waiter = '' } = req.body || {};
+  if (!code) return res.status(400).json({ error: 'Code required (e.g. T09)' });
+  try {
+    const row = req.db.prepare('INSERT INTO tables (code,name,seats,pos_x,pos_y,assigned_waiter) VALUES (?,?,?,?,?,?)').run(code.toUpperCase(), name || `Table ${code}`, seats, pos_x, pos_y, assigned_waiter);
+    logActivity(req.db, req.user, 'table_add', code.toUpperCase());
+    res.status(201).json(req.db.prepare('SELECT * FROM tables WHERE id=?').get(row.lastInsertRowid));
+  } catch { return res.status(400).json({ error: 'Table code already exists' }); }
+});
+r.patch('/admin/tables/:id', auth(['owner', 'manager']), (req, res) => {
+  const t = req.db.prepare('SELECT * FROM tables WHERE id=?').get(req.params.id);
+  if (!t) return res.status(404).json({ error: 'Table not found' });
+  const b = req.body || {};
+  req.db.prepare('UPDATE tables SET name=?, seats=?, pos_x=?, pos_y=?, active=?, assigned_waiter=? WHERE id=?')
+    .run(b.name ?? t.name, b.seats ?? t.seats, b.pos_x ?? t.pos_x, b.pos_y ?? t.pos_y, b.active != null ? (b.active ? 1 : 0) : t.active, b.assigned_waiter ?? t.assigned_waiter ?? '', t.id);
+  logActivity(req.db, req.user, 'table_edit', t.code);
+  res.json(req.db.prepare('SELECT * FROM tables WHERE id=?').get(t.id));
+});
+
+// ---------- admin: reviews / report / dashboard ----------
+r.get('/admin/reviews', auth(['owner', 'manager', 'cashier']), (req, res) => res.json(req.db.prepare('SELECT r.*, t.code table_code FROM reviews r LEFT JOIN tables t ON t.id=r.table_id ORDER BY r.created_at DESC LIMIT 50').all()));
+r.get('/admin/report', auth(['owner', 'manager', 'cashier']), (req, res) => {
+  const date = req.query.date || new Date().toISOString().slice(0, 10);
+  const bills = req.db.prepare("SELECT b.*, o.order_no, t.code table_code FROM bills b JOIN orders o ON o.id=b.order_id JOIN tables t ON t.id=o.table_id WHERE date(b.created_at)=? ORDER BY b.created_at").all(date);
+  const orders = req.db.prepare("SELECT COUNT(*) c, COALESCE(SUM(subtotal),0) s FROM orders WHERE date(created_at)=? AND status != 'Cancelled'").get(date);
+  const reviews = req.db.prepare('SELECT COUNT(*) c, COALESCE(AVG(stars),0) avg FROM reviews WHERE date(created_at)=?').get(date);
+  res.json({ date, bills, total_sales: bills.reduce((a, b) => a + b.total, 0), tips: bills.reduce((a, b) => a + b.tip, 0), orders: orders.c, orders_subtotal: orders.s, reviews: reviews.c, avg_stars: Math.round(reviews.avg * 10) / 10, by_method: bills.reduce((m, b) => { m[b.payment_method] = (m[b.payment_method] || 0) + b.total; return m; }, {}) });
+});
+r.get('/admin/dashboard', auth(['owner', 'manager', 'cashier', 'waiter']), (req, res) => {
+  const today = new Date().toISOString().slice(0, 10);
+  const base = {
+    open_orders: req.db.prepare("SELECT COUNT(*) c FROM orders WHERE status IN ('New','Preparing','Ready')").get().c,
+    open_calls: req.db.prepare("SELECT COUNT(*) c FROM calls WHERE status='open'").get().c,
+  };
+  if (req.user.role === 'waiter') return res.json(base); // waiters see workload, not money
+  res.json({
+    ...base,
+    today_sales: req.db.prepare("SELECT COALESCE(SUM(total),0) s FROM bills WHERE date(created_at)=?").get(today).s,
+    avg_stars: req.db.prepare('SELECT COALESCE(AVG(stars),0) a FROM reviews').get().a,
+    total_points: req.db.prepare('SELECT COALESCE(SUM(points),0) s FROM points').get().s,
+  });
+});
+
+// ---------- admin: users (owner only) ----------
+r.get('/admin/users', auth(['owner']), (req, res) => res.json(req.db.prepare('SELECT id,username,role,name FROM users ORDER BY role, username').all()));
+r.post('/admin/users', auth(['owner']), (req, res) => {
+  const { username, password, name = '', role } = req.body || {};
+  if (!username || !password || !ROLES.includes(role)) return res.status(400).json({ error: 'Username, password and a valid role (owner/manager/cashier/waiter/cook) are required' });
+  if (password.length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters' });
+  try {
+    const row = req.db.prepare('INSERT INTO users (username,password_hash,role,name) VALUES (?,?,?,?)')
+      .run(username.toLowerCase(), bcrypt.hashSync(password, 10), role, name);
+    logActivity(req.db, req.user, 'user_create', `${username} (${role})`);
+    res.status(201).json(req.db.prepare('SELECT id,username,role,name FROM users WHERE id=?').get(row.lastInsertRowid));
+  } catch { return res.status(400).json({ error: 'Username already exists' }); }
+});
+r.patch('/admin/users/:id', auth(['owner']), (req, res) => {
+  const u = req.db.prepare('SELECT * FROM users WHERE id=?').get(req.params.id);
+  if (!u) return res.status(404).json({ error: 'User not found' });
+  const b = req.body || {};
+  if (b.role && !ROLES.includes(b.role)) return res.status(400).json({ error: 'Bad role' });
+  if (b.role) req.db.prepare('UPDATE users SET role=? WHERE id=?').run(b.role, u.id);
+  if (b.name != null) req.db.prepare('UPDATE users SET name=? WHERE id=?').run(b.name, u.id);
+  if (b.password) {
+    if (b.password.length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters' });
+    req.db.prepare('UPDATE users SET password_hash=? WHERE id=?').run(bcrypt.hashSync(b.password, 10), u.id);
+  }
+  logActivity(req.db, req.user, 'user_edit', u.username);
+  res.json(req.db.prepare('SELECT id,username,role,name FROM users WHERE id=?').get(u.id));
+});
+r.delete('/admin/users/:id', auth(['owner']), (req, res) => {
+  const u = req.db.prepare('SELECT * FROM users WHERE id=?').get(req.params.id);
+  if (!u) return res.status(404).json({ error: 'User not found' });
+  if (u.id === req.user.id) return res.status(400).json({ error: 'You cannot delete your own login' });
+  if (u.role === 'owner' && req.db.prepare("SELECT COUNT(*) c FROM users WHERE role='owner'").get().c <= 1) return res.status(400).json({ error: 'Cannot delete the last owner' });
+  req.db.prepare('DELETE FROM users WHERE id=?').run(u.id);
+  logActivity(req.db, req.user, 'user_delete', u.username);
+  res.json({ ok: true });
+});
+
+// ---------- admin: settings (owner only to change) ----------
+r.get('/admin/settings', auth(['owner', 'manager']), (req, res) => res.json({
+  restaurant_name: getSetting(req.db, 'restaurant_name'),
+  wifi_ssid: getSetting(req.db, 'wifi_ssid'),
+  wifi_password: getSetting(req.db, 'wifi_password'),
+  points_per_100: getSetting(req.db, 'points_per_100', '1'),
+}));
+r.patch('/admin/settings', auth(['owner']), (req, res) => {
+  const b = req.body || {};
+  for (const k of ['restaurant_name', 'wifi_ssid', 'wifi_password', 'points_per_100']) if (b[k] != null) setSetting(req.db, k, String(b[k]));
+  logActivity(req.db, req.user, 'settings_edit', Object.keys(b).join(','));
+  res.json({ ok: true });
+});
+
+// ---------- admin: activity log (owner + manager) ----------
+r.get('/admin/activity', auth(['owner', 'manager']), (req, res) => res.json(req.db.prepare('SELECT * FROM activity_log ORDER BY created_at DESC, id DESC LIMIT 100').all()));
+
+// ---------- GDPR: export + erasure (owner only) ----------
+r.get('/admin/gdpr/export', auth(['owner']), (req, res) => {
+  const { tableCode, orderId } = req.query;
+  let orders = [];
+  if (orderId) { const o = req.db.prepare('SELECT * FROM orders WHERE id=?').get(orderId); if (o) orders = [o]; }
+  else if (tableCode) { const t = tableByCode(req.db, tableCode); if (!t) return res.status(404).json({ error: 'Table not found' }); orders = req.db.prepare('SELECT * FROM orders WHERE table_id=? ORDER BY created_at').all(t.id); }
+  else return res.status(400).json({ error: 'Give tableCode or orderId' });
+  const out = orders.map(o => {
+    const items = req.db.prepare('SELECT * FROM order_items WHERE order_id=?').all(o.id);
+    const bill = req.db.prepare('SELECT * FROM bills WHERE order_id=?').get(o.id);
+    const reviews = req.db.prepare('SELECT * FROM reviews WHERE order_id=?').all(o.id);
+    return { order: o, items, bill: bill ? { ...bill, email: bill.email || '' } : null, reviews };
+  });
+  logActivity(req.db, req.user, 'gdpr_export', `tableCode=${tableCode || ''} orderId=${orderId || ''} (${out.length} orders)`);
+  res.json({ restaurant: getSetting(req.db, 'restaurant_name'), slug: req.slug, exported_at: nowIso(), orders: out });
+});
+r.post('/admin/gdpr/erase', auth(['owner']), (req, res) => {
+  const { tableCode, orderId } = req.body || {};
+  let orderIds = [];
+  if (orderId) orderIds = [parseInt(orderId)];
+  else if (tableCode) {
+    const t = tableByCode(req.db, tableCode);
+    if (!t) return res.status(404).json({ error: 'Table not found' });
+    orderIds = req.db.prepare('SELECT id FROM orders WHERE table_id=?').all(t.id).map(o => o.id);
+  } else return res.status(400).json({ error: 'Give tableCode or orderId' });
+  let erased = 0;
+  for (const id of orderIds) {
+    // Anonymise the order (guest name + kitchen notes), drop the e-receipt email,
+    // delete reviews for those orders. Item lines, totals and bills stay for
+    // accounting — they contain no personal data once anonymised.
+    req.db.prepare("UPDATE orders SET guest_name='', notes='' WHERE id=?").run(id);
+    req.db.prepare("UPDATE bills SET email='' WHERE order_id=?").run(id);
+    req.db.prepare('DELETE FROM reviews WHERE order_id=?').run(id);
+    erased++;
+  }
+  logActivity(req.db, req.user, 'gdpr_erase', `tableCode=${tableCode || ''} orderId=${orderId || ''} (${erased} orders anonymised)`);
+  res.json({ ok: true, orders_anonymised: erased });
+});
+
+// ---------- mount tenant router ----------
+// Scoped: /api/r/<slug>/...   Legacy (defaults to Spice House): /api/...
+app.use('/api/r/:slug', tenantMiddleware, r);
+app.use('/api', tenantMiddleware, r);
+
+// ---------- static frontend ----------
+const dist = path.join(process.cwd(), 'dist');
+if (fs.existsSync(dist)) app.use(express.static(dist));
+app.get('*', (req, res) => {
+  const index = path.join(dist, 'index.html');
+  if (fs.existsSync(index)) res.sendFile(index);
+  else res.status(503).send('TableServe frontend not built yet — run npm run build.');
+});
+app.listen(PORT, () => console.log(`TableServe v2 listening on http://localhost:${PORT} — restaurants: ${listRestaurants().map(x => x.slug).join(', ')}`));

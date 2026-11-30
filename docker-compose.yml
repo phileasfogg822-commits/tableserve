@@ -1,0 +1,19 @@
+services:
+  tableserve:
+    build: .
+    image: tableserve:latest
+    container_name: tableserve
+    restart: unless-stopped
+    ports:
+      - "8110:8110"
+    environment:
+      PORT: "8110"
+      JWT_SECRET: ${JWT_SECRET:-change-me-to-a-long-random-secret}
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+    volumes:
+      - ./data:/app/data

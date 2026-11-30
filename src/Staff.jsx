@@ -168,13 +168,15 @@ export default function Staff({ user, slug, onLogout }) {
   const stationColor = { Grill: '#f97316', Fry: '#ea580c', Bar: '#ff8c42' };
   // One-way pipeline: each order shows ONLY its next action — never the
   // current status or an earlier one. Served orders go to billing; Paid
-  // orders can only be Closed.
-  function nextOrderAction(o) {
+  // orders can only be Closed. The COOK only ever sees Preparing and
+  // Ready — he cannot serve, so no Served button is shown to him at all
+  // (the server already 403s it; the button must not even exist for him).
+  function nextOrderAction(o, role = user.role) {
     if (!o) return null;
     if (o.status === 'New') return { label: 'Mark Preparing', status: 'Preparing' };
     if (o.status === 'Preparing') return { label: 'Mark Ready', status: 'Ready' };
-    if (o.status === 'Ready') return { label: 'Mark Served', status: 'Served' };
-    if (o.status === 'Paid') return { label: 'Close order', status: 'Closed' };
+    if (o.status === 'Ready') return role === 'cook' ? null : { label: 'Mark Served', status: 'Served' };
+    if (o.status === 'Paid') return role === 'cook' ? null : { label: 'Close order', status: 'Closed' };
     return null;
   }
   // Active view: at most ONE open order per table (the latest — a table never
@@ -197,7 +199,7 @@ export default function Staff({ user, slug, onLogout }) {
       </header>
       {dash && <div className="stats"><span>Today: <b>{rs(dash.today_sales)}</b></span><span>Open orders: <b>{dash.open_orders}</b></span><span>Open calls: <b>{dash.open_calls}</b></span><span>Avg rating: <b>{Number(dash.avg_stars || 0).toFixed(1)} ★</b></span><span>Points given: <b>{dash.total_points}</b></span></div>}
       {msg && <p className="ok">{msg}</p>}
-      {calls.length > 0 && <div className="calls">{calls.map(c => <div key={c.id} className="call">🔔 <b>{c.table_name}</b> needs help — {new Date(c.created_at).toLocaleTimeString()} <button className="btn small" onClick={() => resolveCall(c.id, 'acknowledged')}>Acknowledge</button> <button className="btn small" onClick={() => resolveCall(c.id, 'resolved')}>Resolve</button></div>)}</div>}
+      {calls.length > 0 && <div className="calls">{calls.map(c => <div key={c.id} className="call">{c.kind === 'bill' ? <>🧾 <b>{c.table_name}</b> asked for the bill — {new Date(c.created_at).toLocaleTimeString()}</> : <>🔔 <b>{c.table_name}</b> needs help — {new Date(c.created_at).toLocaleTimeString()}</>} <button className="btn small" onClick={() => resolveCall(c.id, 'acknowledged')}>Acknowledge</button> <button className="btn small" onClick={() => resolveCall(c.id, 'resolved')}>Resolve</button></div>)}</div>}
       {notifs.filter(n => !n.is_read).length > 0 && <div className="calls">{notifs.filter(n => !n.is_read).map(n => <div key={n.id} className="call">🔔 {n.message} <span className="muted">· {new Date(n.created_at).toLocaleTimeString()}</span> <button className="btn small" onClick={() => dismissNotif(n.id)}>Dismiss</button></div>)}</div>}
 
       <nav className="tabs">

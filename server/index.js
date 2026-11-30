@@ -206,7 +206,10 @@ r.get('/orders/:id', (req, res) => {
 r.get('/table/:code/orders', (req, res) => {
   const t = tableByCode(req.db, req.params.code);
   if (!t) return res.status(404).json({ error: 'Table not found' });
-  res.json(req.db.prepare('SELECT * FROM orders WHERE table_id=? ORDER BY created_at DESC LIMIT 10').all(t.id).map(o => orderWithItems(req.db, o)));
+  // Guests only ever see OPEN orders. A paid/closed/cancelled order belongs
+  // to a previous customer — the next customer scanning the QR must see a
+  // fresh table, never the last guest's order. (Staff history is separate.)
+  res.json(req.db.prepare("SELECT * FROM orders WHERE table_id=? AND status NOT IN ('Paid','Cancelled','Closed') ORDER BY created_at DESC LIMIT 10").all(t.id).map(o => orderWithItems(req.db, o)));
 });
 
 // ---------- KDS ----------
@@ -248,6 +251,9 @@ r.patch('/orders/:id/status', auth(['owner', 'manager', 'cook', 'waiter', 'cashi
   }
   db.prepare("UPDATE orders SET status=?, ready_at=CASE WHEN ?='Ready' THEN datetime('now') ELSE ready_at END, updated_at=datetime('now') WHERE id=?").run(status, status, o.id);
   if (status === 'Ready' || status === 'Served') db.prepare('UPDATE order_items SET status=? WHERE order_id=?').run(status, o.id);
+  // Closing the table resolves any leftover bill request for it — the bill
+  // is done, so the floor must show the table Available for a new order.
+  if (status === 'Closed') db.prepare("UPDATE calls SET status='resolved', resolved_at=datetime('now') WHERE table_id=? AND kind='bill' AND status IN ('open','acknowledged')").run(o.table_id);
   logActivity(db, req.user, 'order_status', `${o.order_no} → ${status}`);
   if (status === 'Ready') {
     // Ready: the CUSTOMER sees the status live, and the WAITER is notified.
@@ -267,14 +273,24 @@ r.patch('/order-items/:id/status', auth(['owner', 'manager', 'cook']), (req, res
   res.json({ ok: true });
 });
 
-// ---------- call waiter ----------
+// ---------- call waiter / ask for bill ----------
+// Two kinds of call, kept separate: 'help' (Call Waiter) and 'bill'
+// (Ask for Bill). A bill request does NOT generate the bill — it asks the
+// waiter to come and generate it. Both notify the waiter (+ manager for
+// bill requests) and show on the staff floor.
 r.post('/calls', (req, res) => {
   const t = tableByCode(req.db, req.body?.tableCode || '');
   if (!t) return res.status(400).json({ error: 'Unknown table' });
-  const existing = req.db.prepare("SELECT * FROM calls WHERE table_id=? AND status='open'").get(t.id);
+  const kind = req.body?.kind === 'bill' ? 'bill' : 'help';
+  const existing = req.db.prepare("SELECT * FROM calls WHERE table_id=? AND kind=? AND status='open'").get(t.id, kind);
   if (existing) return res.json(existing);
-  const row = req.db.prepare('INSERT INTO calls (table_id) VALUES (?)').run(t.id);
-  res.status(201).json(req.db.prepare('SELECT * FROM calls WHERE id=?').get(row.lastInsertRowid));
+  const row = req.db.prepare('INSERT INTO calls (table_id,kind) VALUES (?,?)').run(t.id, kind);
+  const call = req.db.prepare('SELECT * FROM calls WHERE id=?').get(row.lastInsertRowid);
+  if (kind === 'bill') {
+    notify(req.db, { audience: 'waiter', tableId: t.id, kind: 'bill_requested', message: `🧾 ${t.name} asked for the bill — go and generate it!` });
+    notify(req.db, { audience: 'manager', tableId: t.id, kind: 'bill_requested', message: `🧾 ${t.name} asked for the bill.` });
+  }
+  res.status(201).json(call);
 });
 r.get('/calls', auth(['owner', 'manager', 'waiter']), (req, res) => {
   const db = req.db;
@@ -410,6 +426,10 @@ r.post('/bills/generate', optionalAuth, (req, res) => {
   const bill = billFor(db, orderId);
   logActivity(db, req.user, 'bill_generated', `${order.order_no} ${fmtRs(split.total)} (${opts.splitType})`);
   const table = db.prepare('SELECT * FROM tables WHERE id=?').get(order.table_id);
+  // The bill request is fulfilled: the waiter came and generated the bill,
+  // so any open "Ask for Bill" call for this table is resolved — the floor
+  // goes back to Occupied, not stuck on Bill Requested.
+  db.prepare("UPDATE calls SET status='resolved', resolved_at=datetime('now') WHERE table_id=? AND kind='bill' AND status IN ('open','acknowledged')").run(order.table_id);
   notify(db, { audience: 'waiter', tableId: order.table_id, orderId: order.id, billId: bill.id, kind: 'bill_generated', message: `Bill generated for ${table?.name || order.table_id} — Order ${order.order_no}, ${fmtRs(split.total)}. Customer can pay in the app or cash to the waiter.` });
   notify(db, { audience: 'customer', tableId: order.table_id, orderId: order.id, billId: bill.id, kind: 'bill_generated', message: `Your bill is ready — ${fmtRs(split.total)}. Pay online in the app or cash to your waiter.` });
   res.status(201).json({ ...bill, generated: true });

@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, useMemo, useState } from 'react';
+import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { api, rs } from './api.js';
 
 // 3D dish detail is lazy — Three.js is only downloaded when a guest opens a dish.
@@ -39,6 +39,28 @@ export default function Guest({ code, slug }) {
   const [reviewDone, setReviewDone] = useState(false);
   const [pastReviews, setPastReviews] = useState([]); // previous reviews for this table (stars + comment + date, no personal data)
   const [assign, setAssign] = useState({}); // by-item split: { orderItemId: personNumber }
+  const [customAmounts, setCustomAmounts] = useState([]); // custom split: Rs per person
+  const [billDispatched, setBillDispatched] = useState(false); // bill sent (email/WhatsApp/print/download) — page resets once paid + dispatched
+  const [toast, setToast] = useState(null); // friendly in-page notice, auto-dismisses after 3s — NO browser pop-ups anywhere on this page
+  const toastTimer = useRef(null);
+  function showToast(msg, err = false) {
+    if (toastTimer.current) clearTimeout(toastTimer.current);
+    setToast({ msg, err });
+    toastTimer.current = setTimeout(() => setToast(null), 3000);
+  }
+  // Fresh page: after the bill is paid and dispatched (or the table is
+  // closed by staff), NOTHING from the last customer may remain — the page
+  // acts as if a brand-new customer just scanned the QR.
+  function resetGuest(msg) {
+    setOrder(null); setMyOrders([]); setBill(null); setBillGen(null);
+    setCart([]); setGuestName(''); setNotes('');
+    setGuestNotifs([]); setDismissedNotifs([]);
+    setStars(5); setReviewComment(''); setReviewDone(false); setReviewConsent(false);
+    setAssign({}); setCustomAmounts([]); setPayMsg(''); setEmail('');
+    setReceiptEmail(''); setEmailMsg(''); setCallMsg('');
+    setBillDispatched(false); setTab('menu'); setCat('All');
+    if (msg) showToast(msg);
+  }
   const [receiptEmail, setReceiptEmail] = useState('');
   const [emailMsg, setEmailMsg] = useState('');
   const [game, setGame] = useState(null);
@@ -61,7 +83,10 @@ export default function Guest({ code, slug }) {
   useEffect(() => {
     api(`${base}/table/${code}`).then(t => { setTable(t); setPeople(t.seats || 4); }).catch(e => setErr(e.message));
     api(`${base}/menu`).then(setMenu).catch(e => setErr(e.message));
-    api(`${base}/table/${code}/orders`).then(setMyOrders).catch(() => {});
+    // Only OPEN orders come back from the server now — a fresh scan never
+    // sees a previous customer's paid order. If this table still has an
+    // open order (re-scan mid-meal), pick it up as the current order.
+    api(`${base}/table/${code}/orders`).then(os => { const open = (os || []).filter(o => !['Paid', 'Closed', 'Cancelled'].includes(o.status)); setMyOrders(open); if (open.length) setOrder(open[0]); }).catch(() => {});
     api(`${base}/table/${code}/reviews`).then(setPastReviews).catch(() => {});
     // Shareable review link: the guest URL with #review opens the review form.
     if (window.location.hash === '#review') setTimeout(() => document.getElementById('review-section')?.scrollIntoView({ behavior: 'smooth' }), 600);
@@ -87,14 +112,23 @@ export default function Guest({ code, slug }) {
 
   // Poll my latest order status every 3s, and refresh this table's orders
   // every 5s — so a re-scan (or a second phone at the same table) always
-  // shows the current order, its time and its waiting time.
+  // shows the current order, its time and its waiting time. When the order
+  // is Closed by staff (table freed for the next customer) — or Paid AND
+  // the bill already dispatched — the page resets to a fresh customer.
   useEffect(() => {
     if (!order) return;
-    const t = setInterval(() => api(`${base}/orders/${order.id}`).then(setOrder).catch(() => {}), 3000);
+    const t = setInterval(async () => {
+      try {
+        const o = await api(`${base}/orders/${order.id}`);
+        setOrder(o);
+        if (o.status === 'Closed') resetGuest('Thanks for visiting! The table is ready for the next guest. 👋');
+        else if (o.status === 'Paid' && billDispatched) resetGuest('Thanks for visiting — your bill is paid! Enjoy the rest of your day. 👋');
+      } catch {}
+    }, 3000);
     return () => clearInterval(t);
-  }, [order?.id]);
+  }, [order?.id, billDispatched]);
   useEffect(() => {
-    const t = setInterval(() => api(`${base}/table/${code}/orders`).then(setMyOrders).catch(() => {}), 5000);
+    const t = setInterval(() => api(`${base}/table/${code}/orders`).then(os => setMyOrders((os || []).filter(o => !['Paid', 'Closed', 'Cancelled'].includes(o.status)))).catch(() => {}), 5000);
     return () => clearInterval(t);
   }, [code]);
 
@@ -111,19 +145,28 @@ export default function Guest({ code, slug }) {
       if (ex) return c.map(i => i === ex ? { ...i, qty: i.qty + qty } : i);
       return [...c, { dishId: d.id, name: d.name, price, size: size.label, qty, station: d.station }];
     });
+    showToast(`Added ${d.name} to your cart 🛒`);
   }
   function changeQty(idx, d) { setCart(c => c.map((i, j) => j === idx ? { ...i, qty: Math.max(0, i.qty + d) } : i).filter(i => i.qty > 0)); }
 
   async function placeOrder() {
     try {
+      const names = cart.map(i => `${i.qty}× ${i.name}`).join(', ');
       const o = await api(`${base}/orders`, { method: 'POST', body: JSON.stringify({ tableCode: code, items: cart.map(i => ({ dishId: i.dishId, qty: i.qty, size: i.size })), guestName, notes }) });
       setOrder(o); setMyOrders(m => [o, ...m.filter(x => x.id !== o.id)]); setCart([]); setTab('menu'); setBillGen(null); setBill(null);
-      alert(o.merged ? `Added to your existing order ${o.order_no} — the kitchen has the new items!` : `Order ${o.order_no} sent to the kitchen!`);
-    } catch (e) { alert(e.message); }
+      showToast(o.merged ? `Added to your order ${o.order_no} — the kitchen has the new items! 🍽️` : `Order ${o.order_no} sent to the kitchen — ${names} on the way! 🍽️`);
+    } catch (e) { showToast(e.message, true); }
   }
   async function callWaiter() {
     try { await api(`${base}/calls`, { method: 'POST', body: JSON.stringify({ tableCode: code }) }); setCallMsg('Waiter called — help is on the way!'); setTimeout(() => setCallMsg(''), 8000); }
     catch (e) { setCallMsg(e.message); }
+  }
+  // Ask for Bill: NOT a bill by itself — it asks the waiter to come and
+  // generate the bill. Staff see "Bill Requested" on the floor + a
+  // notification; the waiter and manager are notified.
+  async function askForBill() {
+    try { await api(`${base}/calls`, { method: 'POST', body: JSON.stringify({ tableCode: code, kind: 'bill' }) }); showToast('Your waiter is on the way with the bill! 🧾'); }
+    catch (e) { showToast(e.message, true); }
   }
   // Step 1 — generate the bill (creates the bill record, no money taken).
   // Step 2 — pay it: online in the app (Bank Transfer / Card / Google Pay /
@@ -133,7 +176,7 @@ export default function Guest({ code, slug }) {
     if (!order) return;
     try {
       const assignments = splitType === 'by-item' ? Object.entries(assign).map(([itemId, person]) => ({ itemId: parseInt(itemId), person })) : [];
-      const b = await api(`${base}/bills/generate`, { method: 'POST', body: JSON.stringify({ orderId: order.id, splitType, people, tipPct, assignments }) });
+      const b = await api(`${base}/bills/generate`, { method: 'POST', body: JSON.stringify({ orderId: order.id, splitType, people, tipPct, assignments, customAmounts: splitType === 'custom' ? customAmounts : [] }) });
       setBillGen(b); setPayMsg(b.already_existed ? 'Bill was already generated for this order.' : 'Bill generated — pay online in the app or cash to your waiter.');
     } catch (e) { setPayMsg(e.message); }
   }
@@ -152,7 +195,7 @@ export default function Guest({ code, slug }) {
       setReviewDone(true);
       api(`${base}/table/${code}/reviews`).then(setPastReviews).catch(() => {});
     }
-    catch (e) { alert(e.message); }
+    catch (e) { showToast(e.message, true); }
   }
   // Bill copies: email (server sends it if SMTP is set up, otherwise the
   // mailto link below), WhatsApp share link, print. There is NO WhatsApp
@@ -168,6 +211,7 @@ export default function Guest({ code, slug }) {
     try {
       const r = await api(`${base}/receipt/${bill.id}/email`, { method: 'POST', body: JSON.stringify({ email: receiptEmail }) });
       setEmailMsg(r.email_sent ? `Receipt sent to ${receiptEmail}` : (r.email_error || 'Email could not be sent — use the mail-to link instead.'));
+      setBillDispatched(true); // bill dispatched — page resets once paid
     } catch (e) { setEmailMsg(e.message); }
   }
   async function startGame() {
@@ -185,6 +229,26 @@ export default function Guest({ code, slug }) {
 
   const tip = order ? Math.round(order.subtotal * tipPct / 100) : 0;
   const splitEach = order ? Math.round((order.subtotal + tip) / people) : 0;
+  // Dishes in the selected category (for the count label + the chips).
+  const catCount = cat === 'All' ? menu.dishes.length : menu.dishes.filter(d => d.category === cat).length;
+  // The order's items, filtered by the same category chips as the menu —
+  // the chips above filter the bill's item list too.
+  const billItems = order ? order.items.filter(i => cat === 'All' || (i.category || '') === cat) : [];
+  // Live split preview — each person's share updates as items are assigned
+  // (by-item) or amounts are typed (custom).
+  function splitPreview() {
+    if (!order) return [];
+    const total = order.subtotal + tip;
+    if (splitType === 'equal') { const base = Math.floor(total / people); return Array.from({ length: people }, (_, i) => ({ person: i + 1, amount: i === people - 1 ? total - base * (people - 1) : base })); }
+    if (splitType === 'by-item') {
+      const per = Array.from({ length: people }, () => 0);
+      for (const it of order.items) { const p = assign[it.id] || 1; if (p >= 1 && p <= people) per[p - 1] += it.price * it.qty; }
+      const assigned = per.reduce((a, b) => a + b, 0);
+      if (assigned === 0) { const base = Math.floor(total / people); return Array.from({ length: people }, (_, i) => ({ person: i + 1, amount: i === people - 1 ? total - base * (people - 1) : base })); }
+      return per.map((amt, i) => ({ person: i + 1, amount: amt + Math.round(tip * amt / assigned) }));
+    }
+    return Array.from({ length: people }, (_, i) => ({ person: i + 1, amount: customAmounts[i] || 0 }));
+  }
 
   return (
     <div className="wrap guest">
@@ -196,8 +260,12 @@ export default function Guest({ code, slug }) {
       </header>
       <div className="guest-head">
         <div><h1>{table.name}</h1><p className="muted">{menu.restaurant || 'TableServe'} · Har table par website — no app, no login</p></div>
-        <button className="btn warn" onClick={callWaiter}>🔔 Call Waiter</button>
+        <div className="guest-head-btns">
+          <button className="btn warn" onClick={callWaiter}>🔔 Call Waiter</button>{' '}
+          <button className="btn" onClick={askForBill}>🧾 Ask for Bill</button>
+        </div>
       </div>
+      {toast && <div className={`toast${toast.err ? ' err' : ''}`} role="status">{toast.msg}</div>}
       {callMsg && <p className="ok">{callMsg}</p>}
       {guestNotifs.filter(n => !dismissedNotifs.includes(n.id)).slice(0, 1).map(n => <p key={n.id} className="ok">🔔 {n.message} <button className="btn small" onClick={() => setDismissedNotifs(d => [...d, n.id])}>Dismiss</button></p>)}
       <div className="card table-card">
@@ -216,23 +284,19 @@ export default function Guest({ code, slug }) {
         <div className="hero-search"><span>🔍</span><input placeholder="Search restaurants, dishes, or cuisines" value={q} onChange={e => setQ(e.target.value)} aria-label="Search dishes" /></div>
       </section>
 
-      <div className="section-head"><h2>Quick Picks</h2><span className="muted filter-label">FILTER</span></div>
-      <div className="chips">
-        {['All', ...menu.categories].map(c => <button key={c} className={`chip ${cat === c ? 'on' : ''}`} onClick={() => { setCat(c); setTab('menu'); }}>{c}</button>)}
-      </div>
-
-      <div className="stats-row">
-        <div className="stat-card"><span>TABLES</span><b>8</b></div>
-        <div className="stat-card"><span>DISHES</span><b>{menu.dishes.length || '—'}</b></div>
-        <div className="stat-card"><span>AVG WAIT</span><b>15m</b></div>
-      </div>
-
-      <nav className="tabs">
+      {/* Compact tabs — small, one line, directly above the categories. */}
+      <nav className="tabs compact">
         <button className={tab === 'menu' ? 'on' : ''} onClick={() => setTab('menu')}>🍴 Menu</button>
         <button className={tab === 'zone' ? 'on' : ''} onClick={() => setTab('zone')}>🎮 Guest Zone</button>
-        <button className={tab === 'bill' ? 'on' : ''} onClick={() => setTab('bill')}>🧾 Bill & Pay {order ? '' : ''}</button>
+        <button className={tab === 'bill' ? 'on' : ''} onClick={() => setTab('bill')}>🧾 Bill & Pay</button>
         <span className="cart-badge">🛒 {cartCount} · {rs(cartTotal)}</span>
       </nav>
+
+      <div className="section-head"><h2>Quick Picks</h2><span className="muted count-label">{catCount} dish{catCount === 1 ? '' : 'es'}</span></div>
+      {/* Categories: one horizontal sliding line — slide sideways for more. */}
+      <div className="chips">
+        {['All', ...menu.categories].map(c => { const n = c === 'All' ? menu.dishes.length : menu.dishes.filter(d => d.category === c).length; return <button key={c} className={`chip ${cat === c ? 'on' : ''}`} onClick={() => setCat(c)}>{c} ({n})</button>; })}
+      </div>
 
       {tab === 'menu' && <>
         <div className="deals">{menu.dishes.filter(d => d.deal).map(d => <div key={d.id} className="deal">🔥 {d.deal}: {d.name} — {rs(d.price)}</div>)}</div>
@@ -291,17 +355,25 @@ export default function Guest({ code, slug }) {
         {order && !['Paid', 'Closed', 'Cancelled'].includes(order.status) && !bill && <>
           <p>Order {order.order_no} · Subtotal <b>{rs(order.subtotal)}</b></p>
           {(!billGen || billGen.status !== 'generated') && <>
-            <p className="muted">Step 1 — generate your bill first. The waiter can also generate it for you.</p>
+            <p className="muted">Step 1 — generate your bill first. The waiter can also generate it for you — or tap 🧾 Ask for Bill above and the waiter will come.</p>
             <label>Split:
               <select value={splitType} onChange={e => setSplitType(e.target.value)}>
                 <option value="equal">Equal split</option><option value="by-item">By item</option><option value="custom">Custom amounts</option>
               </select></label>
             {splitType === 'equal' && <label>People: <input type="number" min="1" max="12" value={people} onChange={e => setPeople(parseInt(e.target.value) || 1)} /> → {rs(splitEach)} each <span className="muted">(defaults to the table's {table?.seats || ''} seats)</span></label>}
-            {splitType === 'by-item' && <div>
-              <p className="muted">Assign each dish to a person (1–{people}):</p>
-              {order.items.map(i => <label key={i.id}>{i.qty}× {i.name} — {rs(i.price * i.qty)}: <select value={assign[i.id] || 1} onChange={e => setAssign(a => ({ ...a, [i.id]: parseInt(e.target.value) }))}>{Array.from({ length: people }, (_, n) => n + 1).map(n => <option key={n} value={n}>Person {n}</option>)}</select></label>)}
+            {splitType === 'custom' && <div>
+              <p className="muted">Type each person's amount — they must add up to the total {rs(order.subtotal + tip)}:</p>
+              {Array.from({ length: people }, (_, i) => <label key={i}>Person {i + 1}: <input type="number" min="0" value={customAmounts[i] || ''} placeholder="0" onChange={e => setCustomAmounts(a => { const n = [...a]; n[i] = parseInt(e.target.value) || 0; return n; })} /></label>)}
+              <p className="muted">Entered so far: {rs(customAmounts.reduce((a, b) => a + (b || 0), 0))} · Remaining: {rs((order.subtotal + tip) - customAmounts.reduce((a, b) => a + (b || 0), 0))}</p>
             </div>}
-            {splitType === 'custom' && <p className="muted">Custom amounts are entered on the staff screen; the total must equal {rs(order.subtotal + tip)}.</p>}
+            <h3>Your items — tap a category chip above to filter</h3>
+            {billItems.length ? billItems.map(i => <div key={i.id} className="cart-row">
+              <span>{i.qty}× {i.name}{i.size ? ` (${i.size})` : ''}</span>
+              <span>{rs(i.price * i.qty)}</span>
+              {splitType === 'by-item' && <select value={assign[i.id] || 1} onChange={e => setAssign(a => ({ ...a, [i.id]: parseInt(e.target.value) }))}>{Array.from({ length: people }, (_, n) => n + 1).map(n => <option key={n} value={n}>Person {n}</option>)}</select>}
+            </div>) : <p className="muted">No items in this category — tap All above to see everything.</p>}
+            {splitType === 'by-item' && <p className="muted">Assign each dish to a person above — unassigned dishes go to Person 1.</p>}
+            <p><b>Split preview:</b> {splitPreview().map(s => `Person ${s.person}: ${rs(s.amount)}`).join(' · ')}</p>
             <label>Tip:
               <select value={tipPct} onChange={e => setTipPct(parseInt(e.target.value))}>
                 <option value="0">No tip</option><option value="5">5%</option><option value="10">10%</option><option value="15">15%</option>
@@ -324,8 +396,9 @@ export default function Guest({ code, slug }) {
           <p>Receipt {bill.receipt_no} · Order {bill.order.order_no}<br />Table {bill.order.table_code} · {new Date(bill.created_at).toLocaleString('en-PK')}</p>
           {bill.order.items.map((it, i) => <p key={i}>{it.qty} × {it.name}{it.size ? ` (${it.size})` : ''} — {rs(it.price * it.qty)}</p>)}
           <p>Subtotal: {rs(bill.subtotal)}<br />Tip: {rs(bill.tip)}<br /><b>Total: {rs(bill.total)}</b><br />Payment: {bill.payment_method}<br />Split: {bill.split_type} ({bill.people} {bill.people === 1 ? 'person' : 'people'}){bill.split_details.map(s => <><br />Person {s.person}: {rs(s.amount)}</>)}</p>
-          <button className="btn" onClick={() => window.print()}>🖨️ Print / Save as PDF</button>
+          <button className="btn" onClick={() => { setBillDispatched(true); window.print(); }}>🖨️ Print / Save as PDF</button>
           <button className="btn" onClick={() => {
+            setBillDispatched(true);
             const blob = new Blob([document.getElementById('receipt').innerText], { type: 'text/plain' });
             const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `${bill.receipt_no}.txt`; a.click();
           }}>⬇️ Download receipt</button>
@@ -334,10 +407,12 @@ export default function Guest({ code, slug }) {
           <input placeholder="Email for the receipt" value={receiptEmail} onChange={e => setReceiptEmail(e.target.value)} />
           <button className="btn" onClick={emailReceipt}>✉️ Email receipt</button>
           {emailMsg && <p className="muted">{emailMsg}</p>}
-          <p><a className="btn" href={`mailto:?subject=${encodeURIComponent(`Receipt ${bill.receipt_no} — ${menu.restaurant || 'TableServe'}`)}&body=${encodeURIComponent(receiptShareText())}`}>✉️ Email via your mail app</a>{' '}
-            <a className="btn" target="_blank" rel="noreferrer" href={`https://wa.me/?text=${encodeURIComponent(receiptShareText())}`}>💬 WhatsApp receipt</a></p>
+          <p><a className="btn" onClick={() => setBillDispatched(true)} href={`mailto:?subject=${encodeURIComponent(`Receipt ${bill.receipt_no} — ${menu.restaurant || 'TableServe'}`)}&body=${encodeURIComponent(receiptShareText())}`}>✉️ Email via your mail app</a>{' '}
+            <a className="btn" target="_blank" rel="noreferrer" onClick={() => setBillDispatched(true)} href={`https://wa.me/?text=${encodeURIComponent(receiptShareText())}`}>💬 WhatsApp receipt</a></p>
           <p className="muted">Email and WhatsApp send the receipt text with a link to rate your meal. WhatsApp opens your own WhatsApp to send it — the app does not send messages by itself.</p>
         </div>}
+        {/* Bill dispatched — this page now resets to a fresh customer. */}
+        {bill && <button className="btn primary big" onClick={() => resetGuest('Thanks for visiting! 👋')}>✅ Done — start fresh</button>}
         {payMsg && <p className="ok">{payMsg}</p>}
         {bill && <div className="card">
           <h3>How was your meal? ⭐</h3>

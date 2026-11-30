@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react';
 import Guest from './Guest.jsx';
 import Staff from './Staff.jsx';
+import Landing from './Landing.jsx';
 import { api } from './api.js';
 
 // Routes:
-//   /                          — restaurant picker (all restaurants on this cloud)
+//   /                          — TableServe landing page (what it does + Try it)
 //   /r/:slug/t/:code           — guest QR menu for that restaurant
 //   /t/:code                   — legacy guest link, defaults to Spice House
 //   /r/:slug/staff  |  /staff  — staff login for that restaurant (legacy = Spice House)
@@ -93,43 +94,7 @@ export default function App() {
     return <Staff user={user} slug={route.slug} onLogout={logout} />;
   }
 
-  // Home — pick a restaurant (multi-tenant cloud front door)
-  return (
-    <div className="wrap">
-      <header className="app-header">
-        <div className="brand"><span className="logo-badge">🍽️</span><b>TableServe</b></div>
-        <div className="header-actions"><span className="muted">Multi-restaurant cloud</span></div>
-      </header>
-      <section className="hero">
-        <span className="hero-pill">● LIVE IN YOUR AREA</span>
-        <h2>Find the best food around you</h2>
-        <p>Har table par website — every table has a QR code. Scan it, see the live menu, order from your phone, play while you wait, split the bill and pay at the table.</p>
-      </section>
-      <div className="stats-row">
-        <div className="stat-card"><span>RESTAURANTS</span><b>{restaurants.length || '—'}</b></div>
-        <div className="stat-card"><span>TABLES</span><b>8</b></div>
-        <div className="stat-card"><span>AVG WAIT</span><b>15m</b></div>
-      </div>
-      <h2>Choose a restaurant</h2>
-      {!restaurants.length && <p className="muted">Loading restaurants…</p>}
-      {restaurants.map(r => (
-        <div key={r.slug} className="card">
-          <h2>{r.name}</h2>
-          <p>Guest demo — the Reel's birthday table: <a href={`/r/${r.slug}/t/T07`}><b>Table 07 → /r/{r.slug}/t/T07</b></a></p>
-          <p><a href={`/r/${r.slug}/staff`}><b>Staff login →</b></a> · <a href={`/r/${r.slug}/privacy`}>Privacy notice</a></p>
-          <p className="muted">Each restaurant has its own database, menu, orders and logins — nothing is shared between restaurants.</p>
-        </div>
-      ))}
-      <div className="card"><h2>What it does</h2><ul>
-        <li>QR menu with spice, sizes, deals, search &amp; filters — no app, no login. Tap a dish to see it in 3D.</li>
-        <li>Self-order straight to the kitchen (KDS by Grill / Fry / Bar, timers, &gt;15 min turns red)</li>
-        <li>Guest Zone: Wi-Fi password, rewards points, Tic-Tac-Toe vs another table or the house bot</li>
-        <li>Call Waiter → live floor map, tap a table for order &amp; bill</li>
-        <li>Split bill (equal / by-item / custom), tip, payment recorded only: Cash, Bank Transfer, Card, Google Pay, EasyPaisa, JazzCash</li>
-        <li>E-receipt (view / download / print, email if SMTP set) + 1–5 star review</li>
-        <li>Roles: Owner, Manager, Cashier, Waiter, Cook — each person has their own login and only sees their own tools</li>
-      </ul></div>
-      <p className="muted">TableServe v2 — one database per restaurant, GDPR privacy notice on every restaurant. See ARCHITECTURE.md and PRIVACY.md in the repo.</p>
-    </div>
-  );
+  // Home — the TableServe landing page (what it does + Try it). The only
+  // login entry here is the discreet "Staff login" link in the footer.
+  return <Landing restaurants={restaurants} />;
 }

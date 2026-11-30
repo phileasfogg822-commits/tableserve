@@ -40,7 +40,7 @@ CREATE TABLE IF NOT EXISTS tables (id INTEGER PRIMARY KEY AUTOINCREMENT, code TE
 CREATE TABLE IF NOT EXISTS dishes (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, description TEXT DEFAULT '', price INTEGER NOT NULL, category TEXT NOT NULL, spice TEXT DEFAULT 'Mild', veg INTEGER NOT NULL DEFAULT 1, station TEXT DEFAULT 'Fry', sizes TEXT DEFAULT '[]', emoji TEXT DEFAULT '🍽️', deal TEXT DEFAULT '', available INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE IF NOT EXISTS orders (id INTEGER PRIMARY KEY AUTOINCREMENT, order_no TEXT UNIQUE NOT NULL, table_id INTEGER NOT NULL REFERENCES tables(id), guest_name TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'New', notes TEXT DEFAULT '', subtotal INTEGER NOT NULL DEFAULT 0, ready_at TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')));
 CREATE TABLE IF NOT EXISTS order_items (id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL REFERENCES orders(id), dish_id INTEGER, name TEXT NOT NULL, price INTEGER NOT NULL, qty INTEGER NOT NULL DEFAULT 1, size TEXT DEFAULT '', station TEXT DEFAULT 'Fry', status TEXT NOT NULL DEFAULT 'New', notes TEXT DEFAULT '');
-CREATE TABLE IF NOT EXISTS calls (id INTEGER PRIMARY KEY AUTOINCREMENT, table_id INTEGER NOT NULL REFERENCES tables(id), status TEXT NOT NULL DEFAULT 'open', created_at TEXT NOT NULL DEFAULT (datetime('now')), resolved_at TEXT);
+CREATE TABLE IF NOT EXISTS calls (id INTEGER PRIMARY KEY AUTOINCREMENT, table_id INTEGER NOT NULL REFERENCES tables(id), kind TEXT NOT NULL DEFAULT 'help', status TEXT NOT NULL DEFAULT 'open', created_at TEXT NOT NULL DEFAULT (datetime('now')), resolved_at TEXT);
 CREATE TABLE IF NOT EXISTS bills (id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL REFERENCES orders(id), receipt_no TEXT UNIQUE, split_type TEXT NOT NULL DEFAULT 'equal', people INTEGER NOT NULL DEFAULT 1, split_details TEXT DEFAULT '[]', subtotal INTEGER NOT NULL, tip INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL, payment_method TEXT, email TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'generated', created_at TEXT NOT NULL DEFAULT (datetime('now')));
 CREATE TABLE IF NOT EXISTS notifications (id INTEGER PRIMARY KEY AUTOINCREMENT, audience TEXT NOT NULL, table_id INTEGER, order_id INTEGER, bill_id INTEGER, kind TEXT NOT NULL, message TEXT NOT NULL, is_read INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now')));
 CREATE TABLE IF NOT EXISTS reviews (id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER, table_id INTEGER, stars INTEGER NOT NULL, comment TEXT DEFAULT '', created_at TEXT NOT NULL DEFAULT (datetime('now')));
@@ -162,6 +162,10 @@ export function openTenant(slug) {
     migrateBills(db);
     const cols = db.prepare('PRAGMA table_info(tables)').all().map(c => c.name);
     if (!cols.includes('assigned_waiter')) db.exec("ALTER TABLE tables ADD COLUMN assigned_waiter TEXT DEFAULT ''");
+    // Calls gained a kind ('help' | 'bill') — the "Ask for Bill" button is a
+    // bill-request call, not a call for help.
+    const callCols = db.prepare('PRAGMA table_info(calls)').all().map(c => c.name);
+    if (callCols.length && !callCols.includes('kind')) db.exec("ALTER TABLE calls ADD COLUMN kind TEXT NOT NULL DEFAULT 'help'");
     // Orders gained ready_at (when the kitchen marked them Ready) — the
     // 5-minute serve reminder is measured from it.
     const orderCols = db.prepare('PRAGMA table_info(orders)').all().map(c => c.name);
@@ -236,21 +240,27 @@ export function setSetting(db, k, v) { db.prepare('INSERT INTO settings (key,val
 export function dishRow(r) { return r ? { ...r, veg: !!r.veg, available: !!r.available, sizes: JSON.parse(r.sizes || '[]') } : null; }
 export function orderWithItems(db, order) {
   if (!order) return null;
-  const items = db.prepare('SELECT * FROM order_items WHERE order_id=? ORDER BY id').all(order.id);
+  // Category comes from the dish, so the guest can filter the bill's items
+  // by category exactly like the menu.
+  const items = db.prepare('SELECT oi.*, d.category AS category FROM order_items oi LEFT JOIN dishes d ON d.id = oi.dish_id WHERE oi.order_id=? ORDER BY oi.id').all(order.id);
   const table = db.prepare('SELECT * FROM tables WHERE id=?').get(order.table_id);
   return { ...order, table_code: table?.code, table_name: table?.name, items };
 }
 export function floorStatus(db, table) {
-  const openCall = db.prepare("SELECT * FROM calls WHERE table_id=? AND status='open' ORDER BY created_at DESC LIMIT 1").get(table.id);
-  const ackCall = db.prepare("SELECT * FROM calls WHERE table_id=? AND status='acknowledged' ORDER BY created_at DESC LIMIT 1").get(table.id);
+  const openCall = db.prepare("SELECT * FROM calls WHERE table_id=? AND kind='help' AND status='open' ORDER BY created_at DESC LIMIT 1").get(table.id);
+  const ackCall = db.prepare("SELECT * FROM calls WHERE table_id=? AND kind='help' AND status='acknowledged' ORDER BY created_at DESC LIMIT 1").get(table.id);
+  // A bill request is a separate kind of call: the table asked for the bill.
+  const billRequest = db.prepare("SELECT * FROM calls WHERE table_id=? AND kind='bill' AND status IN ('open','acknowledged') ORDER BY created_at DESC LIMIT 1").get(table.id);
   const order = db.prepare("SELECT * FROM orders WHERE table_id=? AND status NOT IN ('Paid','Cancelled','Closed') ORDER BY created_at DESC LIMIT 1").get(table.id);
   // Table status: Occupied while an open order exists, Available once the
-  // order is Closed (or there is no order). A call for help overrides it.
+  // order is Closed (or there is no order). A call for help overrides it;
+  // a bill request shows as Bill Requested.
   let status = 'Available';
   if (openCall || ackCall) status = 'Needs Help';
+  else if (billRequest) status = 'Bill Requested';
   else if (order) status = 'Occupied';
   const withReady = order ? { ...orderWithItems(db, order), ready_min: readyMin(order), ready_overdue: readyOverdue(order) } : null;
-  return { status, openCall: openCall || ackCall || null, order: withReady };
+  return { status, openCall: openCall || ackCall || null, billRequest: billRequest || null, order: withReady };
 }
 // Minutes since an order was marked Ready (null if never Ready).
 export function readyMin(order) {

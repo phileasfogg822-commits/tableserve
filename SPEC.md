@@ -69,3 +69,37 @@ local SQLite, offline-first, syncs to cloud) and Android tablet APK
 (native Kotlin/Compose, waiter-focused) are **plan/scaffold only** — see
 ARCHITECTURE.md. Keep PKR, 3D dish view, orange MenuLink theme, all v1
 features, idempotent seed.
+
+## Service flow (v2.1 — full table journey)
+1. **Order:** customer scans the table QR and orders, or the waiter takes the
+   order at the table (floor → table → Take order). One open order per table:
+   a second order merges into it. The moment an order is placed, the kitchen
+   (cook) and the waiter are NOTIFIED in-app — KDS alone is not a notification.
+2. **Kitchen:** cook taps Preparing, works, taps Ready. Customer AND waiter
+   see the Ready status; the waiter gets a notification.
+3. **Serve:** waiter serves and marks Served. If Ready → Served does not
+   happen within 5 minutes, the waiter is notified AGAIN (one reminder per
+   5-minute window, repeating while still Ready; KDS/floor show a red
+   "Ready X min — serve now" badge). Statuses are one-way only:
+   New → Preparing → Ready → Served → Paid → Closed.
+4. **Reviews:** can be given at ANY time — no order or paid bill needed — via
+   the live link on the customer's phone (`/r/<slug>/t/<code>#review`), and
+   the review link is in the emailed / WhatsApp bill copy too. Previous
+   reviews for a table are shown on the guest page and in the staff table
+   detail (stars + comment + date, no personal data).
+5. **Bill:** the waiter generates it, or the customer generates it, split
+   either item-wise or equally divided by the number of SEATS at the table.
+   The waiter gets a notification when a bill is generated.
+6. **Payment + close:** the MANAGER (or cashier/waiter) records the payment
+   and tip when he receives the amount — online in the app or cash to the
+   waiter. No payment without a generated bill. After payment the order is
+   Closed and the table is Available again for a new order.
+7. **Bill copies:** after payment the receipt offers Email (server SMTP if
+   set up, otherwise a mailto link), WhatsApp (wa.me share link with receipt
+   + review link — no WhatsApp Business API, no SMS gateway; the share link
+   is what the customer/staff taps), and Print (physical copy). The screen
+   after payment shows the review/rating prompt.
+8. **Extras:** marking a dish unavailable notifies the waiter and the
+   customers of tables whose open order contains it (and broadcasts to all
+   waiters); floor status is Occupied while an open order exists, Available
+   after Close.

@@ -33,7 +33,14 @@ export default function Staff({ user, slug, onLogout }) {
   const [billGen, setBillGen] = useState(null); // the generated bill record for the selected order (status 'generated' = unpaid, 'paid' = paid)
   const [notifs, setNotifs] = useState([]); // in-app live alerts: bill generated / bill paid (no SMS/email/push)
   const isOwnerManager = user.role === 'owner' || user.role === 'manager';
-  const canRecord = !isOwnerManager; // only cashier / waiter (staff) record payments; guests pay from their own page
+  // Everyone with a Bills tab can record a payment: the manager records it
+  // (and the tip, if any) when he receives the amount; cashier and waiter
+  // too. Split / people are decided at GENERATION, not at payment.
+  const [menuDishes, setMenuDishes] = useState([]); // live menu, for the waiter take-order form
+  const [takeDish, setTakeDish] = useState('');
+  const [takeSize, setTakeSize] = useState('');
+  const [takeQty, setTakeQty] = useState(1);
+  const [tableReviews, setTableReviews] = useState([]); // previous reviews for the selected table
   const [users, setUsers] = useState([]);
   const [activity, setActivity] = useState([]);
   const [settings, setSettings] = useState(null);
@@ -45,6 +52,7 @@ export default function Staff({ user, slug, onLogout }) {
     if (can('owner', 'manager', 'waiter', 'cashier')) { try { setFloor(await api(`${base}/floor`)); } catch {} }
     if (can('owner', 'manager', 'cook')) { try { setKds(await api(`${base}/kds`)); } catch {} }
     if (can('owner', 'manager', 'waiter', 'cashier')) { try { setOrders(await api(`${base}/orders`)); } catch {} }
+    if (can('owner', 'manager', 'waiter', 'cashier')) { try { const m = await api(`${base}/menu`); setMenuDishes(m.dishes || []); } catch {} }
     if (can('owner', 'manager', 'waiter')) { try { setCalls(await api(`${base}/calls`)); } catch {} }
     if (can('owner', 'manager')) {
       try { setDishes(await api(`${base}/admin/dishes`)); } catch {}
@@ -61,6 +69,11 @@ export default function Staff({ user, slug, onLogout }) {
     try { setDash(await api(`${base}/admin/dashboard`)); } catch {}
   }
   useEffect(() => { load(); const t = setInterval(load, 3000); return () => clearInterval(t); }, []);
+  // Past reviews for the selected table (staff view).
+  useEffect(() => {
+    if (!selTable) { setTableReviews([]); return; }
+    api(`${base}/table/${selTable.code}/reviews`).then(setTableReviews).catch(() => setTableReviews([]));
+  }, [selTable?.code]);
   // When the selected order changes, show its bill if one was already generated.
   useEffect(() => {
     if (!billForm.orderId) { setBillGen(null); return; }
@@ -84,14 +97,41 @@ export default function Staff({ user, slug, onLogout }) {
   async function loadQr(code) { try { const r = await api(`${base}/table/${code}/qr`); setQr(q => ({ ...q, [code]: r })); } catch (e) { setMsg(e.message); } }
   // Record payment = the customer HAS paid. Needs a generated bill first
   // (the server returns 400 "Generate the bill first" otherwise). Records
-  // the payment method, issues the receipt, marks the order Paid.
+  // the payment method and the tip, issues the receipt, marks the order Paid.
+  // After payment the order is Closed (Close button) and the table is free
+  // for a new order.
   async function payBill() {
     if (!billGen || billGen.status !== 'generated') { setMsg('Generate the bill first'); return; }
     try {
-      const b = await api(`${base}/bills`, { method: 'POST', body: JSON.stringify({ orderId: parseInt(billForm.orderId), paymentMethod: billForm.method }) });
-      setMsg(`Paid ${rs(b.total)} by ${b.method || billForm.method} — receipt ${b.receipt_no}. ${b.points_earned} points earned.`);
+      const b = await api(`${base}/bills`, { method: 'POST', body: JSON.stringify({ orderId: parseInt(billForm.orderId), paymentMethod: billForm.method, tipPct: parseInt(billForm.tipPct) }) });
+      setMsg(`Paid ${rs(b.total)} by ${b.method || billForm.method} — receipt ${b.receipt_no}. ${b.points_earned} points earned. Close the order to free the table.`);
       setBillGen(b);
       load();
+    } catch (e) { setMsg(e.message); }
+  }
+  // Waiter takes the order at the table: adds dishes to the table's ONE open
+  // order (the merge rule) or starts a new one if the table is free.
+  async function takeOrder() {
+    if (!selTable || !takeDish) { setMsg('Pick a dish first'); return; }
+    const d = menuDishes.find(x => String(x.id) === String(takeDish));
+    const size = takeSize || (d?.sizes?.[0]?.label || '');
+    try {
+      const o = await api(`${base}/orders`, { method: 'POST', body: JSON.stringify({ tableCode: selTable.code, items: [{ dishId: parseInt(takeDish), qty: parseInt(takeQty) || 1, size }] }) });
+      setMsg(o.merged ? `Added ${takeQty}× ${d?.name} to ${o.order_no} — kitchen notified.` : `Order ${o.order_no} started at ${selTable.name} — kitchen notified.`);
+      setTakeQty(1);
+      load();
+    } catch (e) { setMsg(e.message); }
+  }
+  // Bill copies for staff: WhatsApp share link + email (server sends it if
+  // SMTP is set up, otherwise a mailto link). No WhatsApp API / SMS gateway.
+  function staffReviewLink(tableCode) { return `${window.location.origin}/r/${slug}/t/${tableCode}#review`; }
+  async function emailBillReceipt() {
+    if (!billGen?.id) return;
+    const em = prompt('Email address for this receipt:');
+    if (!em) return;
+    try {
+      const r = await api(`${base}/receipt/${billGen.id}/email`, { method: 'POST', body: JSON.stringify({ email: em }) });
+      setMsg(r.email_sent ? `Receipt sent to ${em}` : (r.email_error || 'Email could not be sent.'));
     } catch (e) { setMsg(e.message); }
   }
   // Generate bill = create a REAL bill record (status 'generated', unpaid)
@@ -143,7 +183,12 @@ export default function Staff({ user, slug, onLogout }) {
   const _seenTables = new Set();
   const activeOrders = openOrders.filter(o => { if (_seenTables.has(o.table_code)) return false; _seenTables.add(o.table_code); return true; });
   const historyOrders = orders.filter(o => ['Paid', 'Cancelled', 'Closed'].includes(o.status));
-  function billOrder(o) { setBillForm(f => ({ ...f, orderId: String(o.id) })); setBillGen(null); setTab('bills'); }
+  function billOrder(o) {
+    // Equal split divides by the number of SEATS at the table.
+    const t = floor.find(x => x.code === o.table_code);
+    setBillForm(f => ({ ...f, orderId: String(o.id), people: t?.seats || f.people }));
+    setBillGen(null); setTab('bills');
+  }
   return (
     <div className="wrap staff">
       <header className="app-header">
@@ -161,19 +206,33 @@ export default function Staff({ user, slug, onLogout }) {
       <p className="muted">You are signed in as <b>{user.name}</b> ({user.role}) at <b>{slug || 'spice-house'}</b> — you only see the tools for your role.</p>
 
       {tab === 'floor' && <>
-        <p className="muted">Live floor map — tap a table for its order, bill & history. Statuses: Free / Ordered / Food Ready / Bill Requested / Needs Help.</p>
+        <p className="muted">Live floor map — tap a table for its order, bill & history. Statuses: Available (free for a new order) / Occupied (an open order is running) / Needs Help.</p>
         <div className="floor">
           {floor.map(t => <button key={t.id} className={`floor-table ${t.status.replace(/ /g, '-')}`} onClick={() => setSelTable(t)}>
-            <b>{t.name}</b><span>{t.seats} seats</span><span>{t.status}</span>{t.openCall && <span>🔔</span>}{t.order && <span>{t.order.order_no} · {rs(t.order.subtotal)}</span>}
+            <b>{t.name}</b><span>{t.seats} seats</span><span>{t.status}</span>{t.openCall && <span>🔔</span>}{t.order && <span>{t.order.order_no} · {rs(t.order.subtotal)}</span>}{t.order?.ready_overdue && <span>🔴 Ready {t.order.ready_min} min — serve now!</span>}
           </button>)}
         </div>
         {selTable && <div className="card"><h3>{selTable.name} — {selTable.status}</h3>
           {selTable.order ? <>
             <p>Order {selTable.order.order_no} · <span className={`pill ${selTable.order.status}`}>{selTable.order.status}</span> · {rs(selTable.order.subtotal)}</p>
+            {selTable.order.ready_overdue && <p>🔴 <b>Ready {selTable.order.ready_min} min — serve it now!</b></p>}
             {selTable.order.items.map(i => <p key={i.id}>{i.qty}× {i.name}{i.size ? ` (${i.size})` : ''} — {rs(i.price * i.qty)} · {i.status}</p>)}
             {(() => { const a = nextOrderAction(selTable.order); return a ? <button className="btn" onClick={() => setOrderStatus(selTable.order.id, a.status)}>{a.label}</button> : null; })()}{' '}
             {selTable.order.status === 'Served' && <button className="btn" onClick={() => billOrder(selTable.order)}>Bill this table →</button>}
-          </> : <p>No open order. History: check Orders tab.</p>}
+          </> : <p>No open order — this table is free for a new order.</p>}
+          {(user.role === 'owner' || user.role === 'manager' || user.role === 'waiter') && <div>
+            <h3>📝 Take order at this table</h3>
+            <p className="muted">Adds to the table's one open order (or starts one if the table is free). The kitchen and waiter are notified.</p>
+            <select value={takeDish} onChange={e => { setTakeDish(e.target.value); const d = menuDishes.find(x => String(x.id) === e.target.value); setTakeSize(d?.sizes?.[0]?.label || ''); }}>
+              <option value="">— pick a dish —</option>
+              {menuDishes.map(d => <option key={d.id} value={d.id}>{d.name} — {rs(d.price)}</option>)}
+            </select>{' '}
+            {(() => { const d = menuDishes.find(x => String(x.id) === String(takeDish)); return d?.sizes?.length ? <select value={takeSize} onChange={e => setTakeSize(e.target.value)}>{d.sizes.map(s => <option key={s.label} value={s.label}>{s.label}{s.add ? ` (+${rs(s.add)})` : ''}</option>)}</select> : null; })()}{' '}
+            <input type="number" min="1" max="20" value={takeQty} style={{ width: 70 }} onChange={e => setTakeQty(parseInt(e.target.value) || 1)} />{' '}
+            <button className="btn primary" onClick={takeOrder}>Add to order</button>
+          </div>}
+          <h3>Previous reviews at this table</h3>
+          {tableReviews.length ? tableReviews.map((r, i) => <p key={i}>{'★'.repeat(r.stars)}{'☆'.repeat(5 - r.stars)} · {r.comment || '—'} · {new Date(r.created_at).toLocaleString()}</p>) : <p className="muted">No reviews at this table yet.</p>}
           <button className="btn" onClick={() => setSelTable(null)}>Close</button>
         </div>}
       </>}
@@ -189,7 +248,7 @@ export default function Staff({ user, slug, onLogout }) {
             </div>)}
           </div>
         ))}
-        <div className="card"><h3>Orders</h3>{(kds.orders || []).map(o => { const a = nextOrderAction(o); return <p key={o.id}>{o.order_no} · {o.table_code} · <span className={`pill ${o.status}`}>{o.status}</span> · {o.elapsed_min} min {o.ageing ? '🔴 over 15 min' : ''} · {rs(o.subtotal)} {a && <button className="btn small" onClick={() => setOrderStatus(o.id, a.status)}>{a.label}</button>}</p>; })}</div>
+        <div className="card"><h3>Orders</h3>{(kds.orders || []).map(o => { const a = nextOrderAction(o); return <p key={o.id}>{o.order_no} · {o.table_code} · <span className={`pill ${o.status}`}>{o.status}</span> · {o.elapsed_min} min {o.ageing ? '🔴 over 15 min' : ''} {o.ready_overdue ? `🔴 Ready ${o.ready_min} min — serve now!` : ''} · {rs(o.subtotal)} {a && <button className="btn small" onClick={() => setOrderStatus(o.id, a.status)}>{a.label}</button>}</p>; })}</div>
       </div>}
 
       {tab === 'orders' && <div className="card"><h3>Open orders — one per table (latest 50)</h3>
@@ -224,27 +283,30 @@ export default function Staff({ user, slug, onLogout }) {
       </div>}
 
       {tab === 'bills' && <div className="card"><h3>Billing — generate a bill first, then record the payment (no gateway, no card capture)</h3>
-        <label>Order: <select value={billForm.orderId} onChange={e => { setBillForm({ ...billForm, orderId: e.target.value }); setBillGen(null); }}><option value="">— choose open order —</option>{activeOrders.map(o => <option key={o.id} value={o.id}>{o.order_no} · {o.table_code} · {rs(o.subtotal)}</option>)}</select></label>
-        {isOwnerManager && <p className="muted">Owner / manager view: you can generate a bill. Recording a payment is the cashier's job — split, tip and payment method are set by the cashier (or the guest) when the bill is generated / paid.</p>}
-        {canRecord && <>
+        <label>Order: <select value={billForm.orderId} onChange={e => { const o = activeOrders.find(x => String(x.id) === e.target.value); const t = o ? floor.find(x => x.code === o.table_code) : null; setBillForm({ ...billForm, orderId: e.target.value, people: t?.seats || billForm.people }); setBillGen(null); }}><option value="">— choose open order —</option>{activeOrders.map(o => <option key={o.id} value={o.id}>{o.order_no} · {o.table_code} · {rs(o.subtotal)}</option>)}</select></label>
+        {isOwnerManager && <p className="muted">Owner / manager view: you generate the bill, and you record the payment (and the tip, if any) when you receive the amount. Split and people are decided when the bill is generated — by the waiter or the customer — not here.</p>}
+        {!isOwnerManager && <>
           <label>Split: <select value={billForm.splitType} onChange={e => setBillForm({ ...billForm, splitType: e.target.value })}><option value="equal">Equal</option><option value="by-item">By item</option><option value="custom">Custom</option></select></label>
           <label>People: <input type="number" min="1" value={billForm.people} onChange={e => setBillForm({ ...billForm, people: e.target.value })} /></label>
-          <label>Tip %: <select value={billForm.tipPct} onChange={e => setBillForm({ ...billForm, tipPct: e.target.value })}><option value="0">0%</option><option value="5">5%</option><option value="10">10%</option><option value="15">15%</option></select></label>
-          <label>Method: <select value={billForm.method} onChange={e => setBillForm({ ...billForm, method: e.target.value })}>{METHODS.map(m => <option key={m}>{m}</option>)}</select></label>
         </>}
+        <label>Tip % (recorded with the payment): <select value={billForm.tipPct} onChange={e => setBillForm({ ...billForm, tipPct: e.target.value })}><option value="0">0%</option><option value="5">5%</option><option value="10">10%</option><option value="15">15%</option></select></label>
+        <label>Method: <select value={billForm.method} onChange={e => setBillForm({ ...billForm, method: e.target.value })}>{METHODS.map(m => <option key={m}>{m}</option>)}</select></label>
         <div>
           <button className="btn" onClick={generateBill}>🧾 Generate bill</button>
           <p className="muted">Generate bill — creates the bill (items, subtotal, tip, total, split) and tells the waiter and the customer it is ready. No money is taken, no receipt yet, the order stays open.</p>
-          {canRecord && <>
-            <button className="btn primary" onClick={payBill} disabled={!billGen || billGen.status !== 'generated'}>Record payment</button>
-            <p className="muted">Record payment — the customer HAS paid (online in the app, or cash to the waiter). This marks the bill paid, issues the receipt number and marks the order Paid. You can only record a payment after the bill is generated.</p>
-          </>}
+          <button className="btn primary" onClick={payBill} disabled={!billGen || billGen.status !== 'generated'}>Record payment</button>
+          <p className="muted">Record payment — the customer HAS paid (online in the app, or cash to the waiter). This marks the bill paid, issues the receipt number and marks the order Paid. You can only record a payment after the bill is generated. Then Close the order to free the table.</p>
         </div>
         {billGen && <div className="card receipt" id="bill-preview">
           <h3>Bill — {billGen.order.order_no} · Table {billGen.order.table_code} · {billGen.status === 'paid' ? `✅ Paid — receipt ${billGen.receipt_no}` : '🕐 Generated — unpaid'}</h3>
           {billGen.order.items.map(i => <p key={i.id}>{i.qty}× {i.name}{i.size ? ` (${i.size})` : ''} — {rs(i.price * i.qty)}</p>)}
           <p>Subtotal: {rs(billGen.subtotal)}<br />Tip: {rs(billGen.tip)}<br /><b>Total: {rs(billGen.total)}</b><br />Split: {billGen.split_type} ({billGen.people} {billGen.people === 1 ? 'person' : 'people'}){billGen.split_details.map(s => <span key={s.person}><br />Person {s.person}: {rs(s.amount)}</span>)}{billGen.status === 'paid' && <><br />Payment: {billGen.payment_method}</>}</p>
           <button className="btn" onClick={() => window.print()}>🖨️ Print bill</button>
+          {billGen.status === 'paid' && <>
+            <button className="btn" onClick={emailBillReceipt}>✉️ Email receipt</button>{' '}
+            <a className="btn" target="_blank" rel="noreferrer" href={`https://wa.me/?text=${encodeURIComponent(`TableServe — Receipt ${billGen.receipt_no}, Order ${billGen.order.order_no}, Table ${billGen.order.table_code}. Total ${rs(billGen.total)} paid by ${billGen.payment_method}. How was your meal? Rate us here: ${staffReviewLink(billGen.order.table_code)}`)}`}>💬 WhatsApp receipt</a>
+            <p className="muted">WhatsApp opens your own WhatsApp to send it — the app does not send messages by itself.</p>
+          </>}
         </div>}
         {report && <><h3>Daily sales — {report.date}</h3>
           <p>Total sales: <b>{rs(report.total_sales)}</b> · Tips: {rs(report.tips)} · Orders: {report.orders} · Reviews: {report.reviews} (avg {report.avg_stars} ★)</p>

@@ -76,7 +76,7 @@ label{display:block;margin:8px 0}
 .floor{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}
 @media(max-width:640px){.floor{grid-template-columns:repeat(2,1fr)}}
 .floor-table{border-radius:var(--radius);padding:14px;border:2px solid #e5e7eb;background:#fff;cursor:pointer;display:flex;flex-direction:column;gap:4px;text-align:left;color:var(--ink)}
-.floor-table.Free{background:#f0fdf4}.floor-table.Ordered{background:#fff7ed}.floor-table.Food-Ready{background:#dcfce7;border-color:#16a34a}
+.floor-table.Free{background:#f0fdf4}.floor-table.Available{background:#f0fdf4}.floor-table.Occupied{background:#fff7ed}.floor-table.Ordered{background:#fff7ed}.floor-table.Food-Ready{background:#dcfce7;border-color:#16a34a}
 .floor-table.Bill-Requested{background:#ffedd5}.floor-table.Needs-Help{background:#fee2e2;border-color:#dc2626;animation:pulse 1.5s infinite}
 @keyframes pulse{50%{opacity:.7}}
 .kds-item{padding:10px;border-bottom:1px solid #f3f4f6}.kds-item.ageing{background:#fef2f2;border-left:4px solid #dc2626}

@@ -38,7 +38,7 @@ const SCHEMA = `
 CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, role TEXT NOT NULL, name TEXT);
 CREATE TABLE IF NOT EXISTS tables (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT UNIQUE NOT NULL, name TEXT NOT NULL, seats INTEGER NOT NULL DEFAULT 4, pos_x INTEGER NOT NULL DEFAULT 0, pos_y INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1, assigned_waiter TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS dishes (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, description TEXT DEFAULT '', price INTEGER NOT NULL, category TEXT NOT NULL, spice TEXT DEFAULT 'Mild', veg INTEGER NOT NULL DEFAULT 1, station TEXT DEFAULT 'Fry', sizes TEXT DEFAULT '[]', emoji TEXT DEFAULT '🍽️', deal TEXT DEFAULT '', available INTEGER NOT NULL DEFAULT 1);
-CREATE TABLE IF NOT EXISTS orders (id INTEGER PRIMARY KEY AUTOINCREMENT, order_no TEXT UNIQUE NOT NULL, table_id INTEGER NOT NULL REFERENCES tables(id), guest_name TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'New', notes TEXT DEFAULT '', subtotal INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')));
+CREATE TABLE IF NOT EXISTS orders (id INTEGER PRIMARY KEY AUTOINCREMENT, order_no TEXT UNIQUE NOT NULL, table_id INTEGER NOT NULL REFERENCES tables(id), guest_name TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'New', notes TEXT DEFAULT '', subtotal INTEGER NOT NULL DEFAULT 0, ready_at TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')));
 CREATE TABLE IF NOT EXISTS order_items (id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL REFERENCES orders(id), dish_id INTEGER, name TEXT NOT NULL, price INTEGER NOT NULL, qty INTEGER NOT NULL DEFAULT 1, size TEXT DEFAULT '', station TEXT DEFAULT 'Fry', status TEXT NOT NULL DEFAULT 'New', notes TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS calls (id INTEGER PRIMARY KEY AUTOINCREMENT, table_id INTEGER NOT NULL REFERENCES tables(id), status TEXT NOT NULL DEFAULT 'open', created_at TEXT NOT NULL DEFAULT (datetime('now')), resolved_at TEXT);
 CREATE TABLE IF NOT EXISTS bills (id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL REFERENCES orders(id), receipt_no TEXT UNIQUE, split_type TEXT NOT NULL DEFAULT 'equal', people INTEGER NOT NULL DEFAULT 1, split_details TEXT DEFAULT '[]', subtotal INTEGER NOT NULL, tip INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL, payment_method TEXT, email TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'generated', created_at TEXT NOT NULL DEFAULT (datetime('now')));
@@ -162,6 +162,10 @@ export function openTenant(slug) {
     migrateBills(db);
     const cols = db.prepare('PRAGMA table_info(tables)').all().map(c => c.name);
     if (!cols.includes('assigned_waiter')) db.exec("ALTER TABLE tables ADD COLUMN assigned_waiter TEXT DEFAULT ''");
+    // Orders gained ready_at (when the kitchen marked them Ready) — the
+    // 5-minute serve reminder is measured from it.
+    const orderCols = db.prepare('PRAGMA table_info(orders)').all().map(c => c.name);
+    if (!orderCols.includes('ready_at')) db.exec('ALTER TABLE orders ADD COLUMN ready_at TEXT');
     // Normalise any v1 role names stored in an imported DB.
     db.prepare("UPDATE users SET role='owner' WHERE role='admin'").run();
     db.prepare("UPDATE users SET role='waiter' WHERE role='staff'").run();
@@ -240,10 +244,42 @@ export function floorStatus(db, table) {
   const openCall = db.prepare("SELECT * FROM calls WHERE table_id=? AND status='open' ORDER BY created_at DESC LIMIT 1").get(table.id);
   const ackCall = db.prepare("SELECT * FROM calls WHERE table_id=? AND status='acknowledged' ORDER BY created_at DESC LIMIT 1").get(table.id);
   const order = db.prepare("SELECT * FROM orders WHERE table_id=? AND status NOT IN ('Paid','Cancelled','Closed') ORDER BY created_at DESC LIMIT 1").get(table.id);
-  let status = 'Free';
+  // Table status: Occupied while an open order exists, Available once the
+  // order is Closed (or there is no order). A call for help overrides it.
+  let status = 'Available';
   if (openCall || ackCall) status = 'Needs Help';
-  else if (order) status = order.status === 'Ready' ? 'Food Ready' : order.status === 'Served' ? 'Bill Requested' : 'Ordered';
-  return { status, openCall: openCall || ackCall || null, order: order ? orderWithItems(db, order) : null };
+  else if (order) status = 'Occupied';
+  const withReady = order ? { ...orderWithItems(db, order), ready_min: readyMin(order), ready_overdue: readyOverdue(order) } : null;
+  return { status, openCall: openCall || ackCall || null, order: withReady };
+}
+// Minutes since an order was marked Ready (null if never Ready).
+export function readyMin(order) {
+  if (!order?.ready_at) return null;
+  return Math.max(0, Math.floor((Date.now() - new Date(order.ready_at).getTime()) / 60000));
+}
+// A Ready order that has waited 5+ minutes to be served is overdue.
+export function readyOverdue(order) {
+  return order?.status === 'Ready' && readyMin(order) != null && readyMin(order) >= READY_REMINDER_MINUTES;
+}
+// 5-minute serve reminder: a Ready order not served within 5 minutes
+// notifies that table's waiter AGAIN — one reminder per 5-minute window
+// per order, repeating while it is still Ready. Called from the staff
+// polling endpoints and from a 60s server interval, so it fires live
+// without anyone having to press anything.
+export const READY_REMINDER_MINUTES = 5;
+export function checkReadyReminders(db) {
+  const ready = db.prepare("SELECT * FROM orders WHERE status='Ready' AND ready_at IS NOT NULL").all();
+  let created = 0;
+  for (const o of ready) {
+    if (readyMin(o) < READY_REMINDER_MINUTES) continue;
+    const recent = db.prepare("SELECT * FROM notifications WHERE kind='ready_reminder' AND order_id=? AND datetime(created_at) >= datetime('now', ?) ORDER BY created_at DESC LIMIT 1")
+      .get(o.id, `-${READY_REMINDER_MINUTES} minutes`);
+    if (recent) continue; // already reminded inside this 5-minute window
+    const table = db.prepare('SELECT * FROM tables WHERE id=?').get(o.table_id);
+    notify(db, { audience: 'waiter', tableId: o.table_id, orderId: o.id, kind: 'ready_reminder', message: `⏰ Order ${o.order_no} (${table?.name || o.table_id}) has been Ready for ${readyMin(o)} min — serve it now!` });
+    created++;
+  }
+  return created;
 }
 // Tables a waiter may see. Other roles see all tables.
 export function waiterTableIds(db, user) {

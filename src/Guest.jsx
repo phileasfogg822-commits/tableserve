@@ -37,6 +37,10 @@ export default function Guest({ code, slug }) {
   const [stars, setStars] = useState(5);
   const [reviewComment, setReviewComment] = useState('');
   const [reviewDone, setReviewDone] = useState(false);
+  const [pastReviews, setPastReviews] = useState([]); // previous reviews for this table (stars + comment + date, no personal data)
+  const [assign, setAssign] = useState({}); // by-item split: { orderItemId: personNumber }
+  const [receiptEmail, setReceiptEmail] = useState('');
+  const [emailMsg, setEmailMsg] = useState('');
   const [game, setGame] = useState(null);
   const [gameMsg, setGameMsg] = useState('');
   const [selectedDish, setSelectedDish] = useState(null); // dish open in the 3D detail view
@@ -55,9 +59,12 @@ export default function Guest({ code, slug }) {
   }
 
   useEffect(() => {
-    api(`${base}/table/${code}`).then(setTable).catch(e => setErr(e.message));
+    api(`${base}/table/${code}`).then(t => { setTable(t); setPeople(t.seats || 4); }).catch(e => setErr(e.message));
     api(`${base}/menu`).then(setMenu).catch(e => setErr(e.message));
     api(`${base}/table/${code}/orders`).then(setMyOrders).catch(() => {});
+    api(`${base}/table/${code}/reviews`).then(setPastReviews).catch(() => {});
+    // Shareable review link: the guest URL with #review opens the review form.
+    if (window.location.hash === '#review') setTimeout(() => document.getElementById('review-section')?.scrollIntoView({ behavior: 'smooth' }), 600);
   }, [code]);
 
   // Fetch the current order's bill (generated or paid) + this table's
@@ -125,7 +132,8 @@ export default function Guest({ code, slug }) {
   async function generateBill() {
     if (!order) return;
     try {
-      const b = await api(`${base}/bills/generate`, { method: 'POST', body: JSON.stringify({ orderId: order.id, splitType, people, tipPct }) });
+      const assignments = splitType === 'by-item' ? Object.entries(assign).map(([itemId, person]) => ({ itemId: parseInt(itemId), person })) : [];
+      const b = await api(`${base}/bills/generate`, { method: 'POST', body: JSON.stringify({ orderId: order.id, splitType, people, tipPct, assignments }) });
       setBillGen(b); setPayMsg(b.already_existed ? 'Bill was already generated for this order.' : 'Bill generated — pay online in the app or cash to your waiter.');
     } catch (e) { setPayMsg(e.message); }
   }
@@ -137,9 +145,30 @@ export default function Guest({ code, slug }) {
       setOrder({ ...order, status: 'Paid' });
     } catch (e) { setPayMsg(e.message); }
   }
+  // Reviews can be given at ANY time — no order and no paid bill needed.
   async function submitReview() {
-    try { await api(`${base}/reviews`, { method: 'POST', body: JSON.stringify({ orderId: bill?.order?.id || order?.id, stars, comment: reviewComment }) }); setReviewDone(true); }
+    try {
+      await api(`${base}/reviews`, { method: 'POST', body: JSON.stringify({ orderId: bill?.order?.id || order?.id || null, tableCode: code, stars, comment: reviewComment }) });
+      setReviewDone(true);
+      api(`${base}/table/${code}/reviews`).then(setPastReviews).catch(() => {});
+    }
     catch (e) { alert(e.message); }
+  }
+  // Bill copies: email (server sends it if SMTP is set up, otherwise the
+  // mailto link below), WhatsApp share link, print. There is NO WhatsApp
+  // Business API and NO SMS gateway in this app — the share link is what
+  // the customer/staff taps to send it.
+  function reviewLink() { return `${window.location.origin}/r/${slug}/t/${code}#review`; }
+  function receiptShareText() {
+    if (!bill) return '';
+    return `${menu.restaurant || 'TableServe'} — Receipt ${bill.receipt_no}, Order ${bill.order.order_no}, Table ${bill.order.table_code}. Total ${rs(bill.total)} paid by ${bill.payment_method}. How was your meal? Rate us here: ${reviewLink()}`;
+  }
+  async function emailReceipt() {
+    if (!bill || !receiptEmail) { setEmailMsg('Enter an email address first'); return; }
+    try {
+      const r = await api(`${base}/receipt/${bill.id}/email`, { method: 'POST', body: JSON.stringify({ email: receiptEmail }) });
+      setEmailMsg(r.email_sent ? `Receipt sent to ${receiptEmail}` : (r.email_error || 'Email could not be sent — use the mail-to link instead.'));
+    } catch (e) { setEmailMsg(e.message); }
   }
   async function startGame() {
     try { const g = await api(`${base}/games`, { method: 'POST', body: JSON.stringify({ tableCode: code }) }); setGame(g); setGameMsg(g.status === 'playing' ? `Joined a game vs ${g.table_b || g.table_a}! You are X.` : 'Waiting for another table… tap a square to play vs the house bot instead.'); }
@@ -267,8 +296,11 @@ export default function Guest({ code, slug }) {
               <select value={splitType} onChange={e => setSplitType(e.target.value)}>
                 <option value="equal">Equal split</option><option value="by-item">By item</option><option value="custom">Custom amounts</option>
               </select></label>
-            {splitType === 'equal' && <label>People: <input type="number" min="1" max="12" value={people} onChange={e => setPeople(parseInt(e.target.value) || 1)} /> → {rs(splitEach)} each</label>}
-            {splitType === 'by-item' && <p className="muted">By-item split is done on the staff floor screen (assign items to people) — here the bill splits equally by default. Choose Equal or Custom.</p>}
+            {splitType === 'equal' && <label>People: <input type="number" min="1" max="12" value={people} onChange={e => setPeople(parseInt(e.target.value) || 1)} /> → {rs(splitEach)} each <span className="muted">(defaults to the table's {table?.seats || ''} seats)</span></label>}
+            {splitType === 'by-item' && <div>
+              <p className="muted">Assign each dish to a person (1–{people}):</p>
+              {order.items.map(i => <label key={i.id}>{i.qty}× {i.name} — {rs(i.price * i.qty)}: <select value={assign[i.id] || 1} onChange={e => setAssign(a => ({ ...a, [i.id]: parseInt(e.target.value) }))}>{Array.from({ length: people }, (_, n) => n + 1).map(n => <option key={n} value={n}>Person {n}</option>)}</select></label>)}
+            </div>}
             {splitType === 'custom' && <p className="muted">Custom amounts are entered on the staff screen; the total must equal {rs(order.subtotal + tip)}.</p>}
             <label>Tip:
               <select value={tipPct} onChange={e => setTipPct(parseInt(e.target.value))}>
@@ -297,18 +329,37 @@ export default function Guest({ code, slug }) {
             const blob = new Blob([document.getElementById('receipt').innerText], { type: 'text/plain' });
             const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `${bill.receipt_no}.txt`; a.click();
           }}>⬇️ Download receipt</button>
+          <hr />
+          <h3>Send this bill</h3>
+          <input placeholder="Email for the receipt" value={receiptEmail} onChange={e => setReceiptEmail(e.target.value)} />
+          <button className="btn" onClick={emailReceipt}>✉️ Email receipt</button>
+          {emailMsg && <p className="muted">{emailMsg}</p>}
+          <p><a className="btn" href={`mailto:?subject=${encodeURIComponent(`Receipt ${bill.receipt_no} — ${menu.restaurant || 'TableServe'}`)}&body=${encodeURIComponent(receiptShareText())}`}>✉️ Email via your mail app</a>{' '}
+            <a className="btn" target="_blank" rel="noreferrer" href={`https://wa.me/?text=${encodeURIComponent(receiptShareText())}`}>💬 WhatsApp receipt</a></p>
+          <p className="muted">Email and WhatsApp send the receipt text with a link to rate your meal. WhatsApp opens your own WhatsApp to send it — the app does not send messages by itself.</p>
         </div>}
         {payMsg && <p className="ok">{payMsg}</p>}
-        {bill && !reviewDone && <div className="card">
-          <h3>How was your meal?</h3>
-          <div className="stars">{[1, 2, 3, 4, 5].map(s => <button key={s} className={s <= stars ? 'star on' : 'star'} onClick={() => setStars(s)}>{s <= stars ? '★' : '☆'}</button>)}</div>
-          <input placeholder="Optional comment…" value={reviewComment} onChange={e => setReviewComment(e.target.value)} />
-          <label className="consent"><input type="checkbox" checked={reviewConsent} onChange={e => setReviewConsent(e.target.checked)} /> I agree my star rating and comment may be shown to restaurant staff. No name is published with it. (<a href={privacyPath}>Privacy notice</a>)</label>
-          <button className="btn primary" disabled={!reviewConsent} onClick={submitReview}>Submit {stars}-star review</button>
+        {bill && <div className="card">
+          <h3>How was your meal? ⭐</h3>
+          <p>Your payment is done — please rate your meal below. It only takes a moment.</p>
+          <button className="btn primary" onClick={() => document.getElementById('review-section')?.scrollIntoView({ behavior: 'smooth' })}>⭐ Rate your meal</button>
         </div>}
         {reviewDone && <p className="ok">Thanks for the {stars}-star review! ⭐</p>}
       </div>}
 
+      <div className="card" id="review-section">
+        <h2>⭐ Rate your meal — any time</h2>
+        <p className="muted">You can leave a review whenever you like — before, during or after your meal. No order or payment needed. Share this link with anyone at the table: <a href={reviewLink()}>{reviewLink()}</a></p>
+        {!reviewDone && <>
+          <div className="stars">{[1, 2, 3, 4, 5].map(s => <button key={s} className={s <= stars ? 'star on' : 'star'} onClick={() => setStars(s)}>{s <= stars ? '★' : '☆'}</button>)}</div>
+          <input placeholder="Optional comment…" value={reviewComment} onChange={e => setReviewComment(e.target.value)} />
+          <label className="consent"><input type="checkbox" checked={reviewConsent} onChange={e => setReviewConsent(e.target.checked)} /> I agree my star rating and comment may be shown to restaurant staff. No name is published with it. (<a href={privacyPath}>Privacy notice</a>)</label>
+          <button className="btn primary" disabled={!reviewConsent} onClick={submitReview}>Submit {stars}-star review</button>
+        </>}
+        {reviewDone && <p className="ok">Thanks for the {stars}-star review! ⭐</p>}
+        <h3>Previous reviews at this table</h3>
+        {pastReviews.length ? pastReviews.map((r, i) => <p key={i}>{'★'.repeat(r.stars)}{'☆'.repeat(5 - r.stars)} · {r.comment || '—'} · {new Date(r.created_at).toLocaleString()}</p>) : <p className="muted">No reviews at this table yet — be the first!</p>}
+      </div>
       <p className="muted privacy-foot"><a href={privacyPath}>Privacy notice</a> · No account, no phone number needed — order without giving a name or email. Payments are recorded by method only.</p>
       <nav className="bottom-nav" aria-label="Guest navigation">
         <button className={tab === 'menu' ? 'on' : ''} onClick={() => setTab('menu')}><span className="bn-icon">⌂</span>Home</button>

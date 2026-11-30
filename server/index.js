@@ -14,6 +14,7 @@ import {
   ensureBoot, openTenant, getRestaurant, listRestaurants, createRestaurant,
   platformUser, normalizeRole, ROLES, tableByCode, getSetting, setSetting,
   dishRow, orderWithItems, floorStatus, waiterTableIds, logActivity, fmtRs, notify,
+  checkReadyReminders, readyMin, readyOverdue,
 } from './db.js';
 
 ensureBoot();
@@ -178,6 +179,8 @@ r.post('/orders', (req, res) => {
       db.prepare('DELETE FROM bills WHERE id=?').run(v.id);
     }
     logActivity(db, null, 'order_merged', `${existing.order_no} + ${lines.length} item line(s), subtotal ${fmtRs(newSubtotal)}`);
+    notify(db, { audience: 'cook', tableId: t.id, orderId: existing.id, kind: 'order_placed', message: `🍳 More items for ${existing.order_no} — ${t.name}: ${lines.map(l => `${l.qty}× ${l.name}`).join(', ')} (now ${fmtRs(newSubtotal)})` });
+    notify(db, { audience: 'waiter', tableId: t.id, orderId: existing.id, kind: 'order_placed', message: `📋 ${t.name} added to ${existing.order_no} — ${lines.map(l => `${l.qty}× ${l.name}`).join(', ')} (now ${fmtRs(newSubtotal)})` });
     return res.json({ ...orderWithItems(db, db.prepare('SELECT * FROM orders WHERE id=?').get(existing.id)), merged: true });
   }
   const n = db.prepare('SELECT COUNT(*) c FROM orders').get().c + 1;
@@ -186,6 +189,10 @@ r.post('/orders', (req, res) => {
   const row = ins.run(orderNo, t.id, guestName, 'New', notes, subtotal);
   const insItem = db.prepare('INSERT INTO order_items (order_id,dish_id,name,price,qty,size,station,notes) VALUES (?,?,?,?,?,?,?,?)');
   for (const l of lines) insItem.run(row.lastInsertRowid, l.dish_id, l.name, l.price, l.qty, l.size, l.station, l.notes);
+  // Order placed: the kitchen and the waiter are NOTIFIED (KDS alone is not
+  // a notification) — cook sees it in their alerts, waiter in theirs.
+  notify(db, { audience: 'cook', tableId: t.id, orderId: row.lastInsertRowid, kind: 'order_placed', message: `🍳 New order ${orderNo} — ${t.name}: ${lines.map(l => `${l.qty}× ${l.name}`).join(', ')} (${fmtRs(subtotal)})` });
+  notify(db, { audience: 'waiter', tableId: t.id, orderId: row.lastInsertRowid, kind: 'order_placed', message: `📋 New order ${orderNo} at ${t.name} — ${lines.length} item line(s), ${fmtRs(subtotal)}` });
   res.status(201).json({ ...orderWithItems(db, db.prepare('SELECT * FROM orders WHERE id=?').get(row.lastInsertRowid)), merged: false });
 });
 r.get('/orders/:id', (req, res) => {
@@ -202,12 +209,13 @@ r.get('/table/:code/orders', (req, res) => {
 // ---------- KDS ----------
 r.get('/kds', auth(['owner', 'manager', 'cook']), (req, res) => {
   const db = req.db;
+  checkReadyReminders(db);
   const orders = db.prepare("SELECT * FROM orders WHERE status IN ('New','Preparing','Ready') ORDER BY created_at ASC").all().map(o => {
     const w = orderWithItems(db, o);
-    return { ...w, elapsed_min: elapsedMin(o.created_at), ageing: elapsedMin(o.created_at) > 15 };
+    return { ...w, elapsed_min: elapsedMin(o.created_at), ageing: elapsedMin(o.created_at) > 15, ready_min: readyMin(o), ready_overdue: readyOverdue(o) };
   });
   const byStation = { Grill: [], Fry: [], Bar: [] };
-  for (const o of orders) for (const it of o.items) (byStation[it.station] || (byStation[it.station] = [])).push({ ...it, order_no: o.order_no, order_id: o.id, table_code: o.table_code, order_status: o.status, elapsed_min: o.elapsed_min, ageing: o.ageing });
+  for (const o of orders) for (const it of o.items) (byStation[it.station] || (byStation[it.station] = [])).push({ ...it, order_no: o.order_no, order_id: o.id, table_code: o.table_code, order_status: o.status, elapsed_min: o.elapsed_min, ageing: o.ageing, ready_min: o.ready_min, ready_overdue: o.ready_overdue });
   res.json({ stations: byStation, orders });
 });
 r.patch('/orders/:id/status', auth(['owner', 'manager', 'cook', 'waiter', 'cashier']), (req, res) => {
@@ -235,9 +243,15 @@ r.patch('/orders/:id/status', auth(['owner', 'manager', 'cook', 'waiter', 'cashi
     const ids = waiterTableIds(db, req.user);
     if (ids && !ids.includes(o.table_id)) return res.status(403).json({ error: 'That table is not yours' });
   }
-  db.prepare("UPDATE orders SET status=?, updated_at=datetime('now') WHERE id=?").run(status, o.id);
+  db.prepare("UPDATE orders SET status=?, ready_at=CASE WHEN ?='Ready' THEN datetime('now') ELSE ready_at END, updated_at=datetime('now') WHERE id=?").run(status, status, o.id);
   if (status === 'Ready' || status === 'Served') db.prepare('UPDATE order_items SET status=? WHERE order_id=?').run(status, o.id);
   logActivity(db, req.user, 'order_status', `${o.order_no} → ${status}`);
+  if (status === 'Ready') {
+    // Ready: the CUSTOMER sees the status live, and the WAITER is notified.
+    const table = db.prepare('SELECT * FROM tables WHERE id=?').get(o.table_id);
+    notify(db, { audience: 'waiter', tableId: o.table_id, orderId: o.id, kind: 'order_ready', message: `✅ Order ${o.order_no} (${table?.name || o.table_id}) is Ready — serve it now!` });
+    notify(db, { audience: 'customer', tableId: o.table_id, orderId: o.id, kind: 'order_ready', message: `✅ Your food is ready — your waiter is on the way with order ${o.order_no}!` });
+  }
   res.json(orderWithItems(db, db.prepare('SELECT * FROM orders WHERE id=?').get(o.id)));
 });
 r.patch('/order-items/:id/status', auth(['owner', 'manager', 'cook']), (req, res) => {
@@ -284,6 +298,7 @@ r.patch('/calls/:id', auth(['owner', 'manager', 'waiter']), (req, res) => {
 // ---------- floor & orders list ----------
 r.get('/floor', auth(['owner', 'manager', 'waiter', 'cashier']), (req, res) => {
   const db = req.db;
+  checkReadyReminders(db);
   const ids = waiterTableIds(db, req.user);
   let tables = db.prepare('SELECT * FROM tables WHERE active=1 ORDER BY pos_y, pos_x').all();
   if (ids) tables = tables.filter(t => ids.includes(t.id));
@@ -305,11 +320,24 @@ function billFor(db, orderId) {
   const order = orderWithItems(db, db.prepare('SELECT * FROM orders WHERE id=?').get(orderId));
   return { ...b, split_details: JSON.parse(b.split_details || '[]'), order };
 }
-function receiptText(db, b) {
+function receiptText(db, b, reviewLink = '') {
   const lines = [`${getSetting(db, 'restaurant_name')}`, `Receipt ${b.receipt_no} — Order ${b.order.order_no}`, `Table ${b.order.table_code} — ${new Date(b.created_at).toLocaleString('en-PK')}`, ''];
   for (const it of b.order.items) lines.push(`${it.qty} x ${it.name}${it.size ? ' (' + it.size + ')' : ''} — ${fmtRs(it.price * it.qty)}`);
   lines.push('', `Subtotal: ${fmtRs(b.subtotal)}`, `Tip: ${fmtRs(b.tip)}`, `Total: ${fmtRs(b.total)}`, `Payment: ${b.payment_method}`, `Split: ${b.split_type} (${b.people} ${b.people === 1 ? 'person' : 'people'})`);
+  if (reviewLink) lines.push('', `How was your meal? Rate us here: ${reviewLink}`);
   return lines.join('\n');
+}
+// E-receipt by email. SMTP is optional: without it the caller gets an error
+// and the UI falls back to a mailto link. Never throws — email must never
+// break the payment itself.
+async function sendReceiptEmail(db, bill, email, reviewLink) {
+  if (!email) return { sent: false, error: 'No email address given' };
+  if (!process.env.SMTP_HOST) return { sent: false, error: 'Email is not set up on this server — use the on-screen receipt, or the mail-to link below.' };
+  try {
+    const t = nodemailer.createTransport({ host: process.env.SMTP_HOST, port: parseInt(process.env.SMTP_PORT || '587'), secure: parseInt(process.env.SMTP_PORT || '587') === 465, auth: process.env.SMTP_USER ? { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS } : undefined });
+    await t.sendMail({ from: process.env.SMTP_FROM || 'TableServe <noreply@example.com>', to: email, subject: `Your receipt ${bill.receipt_no} — ${getSetting(db, 'restaurant_name')}`, text: receiptText(db, bill, reviewLink) });
+    return { sent: true };
+  } catch (e) { return { sent: false, error: String(e.message || e) }; }
 }
 // ---------- billing: GENERATE bill, then RECORD payment ----------
 // Generate bill = create a REAL bill record with status 'generated'
@@ -351,9 +379,13 @@ function billPaidNotifications(db, bill) {
 r.post('/bills/generate', optionalAuth, (req, res) => {
   const db = req.db;
   if (req.user?.role === 'cook') return res.status(403).json({ error: 'Role not allowed' });
-  const { orderId, splitType = 'equal', people = 1, assignments = [], customAmounts = [], tipPct = 0, tipAmount = null } = req.body || {};
+  const { orderId, splitType = 'equal', people, assignments = [], customAmounts = [], tipPct = 0, tipAmount = null } = req.body || {};
   const order = db.prepare('SELECT * FROM orders WHERE id=?').get(orderId);
   if (!order) return res.status(404).json({ error: 'Order not found' });
+  // Equal split divides by the number of SEATS at the table unless the
+  // customer/waiter chose a different number of people.
+  const tableSeats = (db.prepare('SELECT seats FROM tables WHERE id=?').get(order.table_id)?.seats) || 1;
+  const peopleCount = people != null ? Math.max(1, parseInt(people) || 1) : (splitType === 'equal' ? tableSeats : 1);
   if (order.status === 'Paid') return res.status(400).json({ error: 'Order already paid' });
   if (order.status === 'Cancelled') return res.status(400).json({ error: 'Order is cancelled' });
   if (req.user?.role === 'waiter') {
@@ -364,7 +396,7 @@ r.post('/bills/generate', optionalAuth, (req, res) => {
   // set split/tip/method.
   const opts = (req.user?.role === 'owner' || req.user?.role === 'manager')
     ? { splitType: 'equal', people: 1, tipPct: 0 }
-    : { splitType, people, assignments, customAmounts, tipPct, tipAmount };
+    : { splitType, people: peopleCount, assignments, customAmounts, tipPct, tipAmount };
   const existing = db.prepare("SELECT * FROM bills WHERE order_id=? AND status='generated' ORDER BY id DESC LIMIT 1").get(orderId);
   if (existing) return res.json({ ...billFor(db, orderId), generated: true, already_existed: true });
   let split;
@@ -382,10 +414,10 @@ r.post('/bills/generate', optionalAuth, (req, res) => {
 r.post('/bills', optionalAuth, async (req, res) => {
   const db = req.db;
   // Cooks never touch money. A logged-in waiter may only bill their own tables.
+  // Owner, manager, cashier and waiter can all record a payment — the manager
+  // records it (and the tip, if any) when he receives the amount.
   if (req.user?.role === 'cook') return res.status(403).json({ error: 'Role not allowed' });
-  // Owner and manager do NOT record payments — that is the cashier's job.
-  if (req.user?.role === 'owner' || req.user?.role === 'manager') return res.status(403).json({ error: 'Recording payment is the cashier\'s job — owner and manager can generate a bill to show or print, but only the cashier, waiter or guest can record a payment.' });
-  const { orderId, paymentMethod, email = '' } = req.body || {};
+  const { orderId, paymentMethod, email = '', tipPct, tipAmount } = req.body || {};
   const METHODS = ['Cash', 'Bank Transfer', 'Card', 'Google Pay', 'EasyPaisa', 'JazzCash'];
   if (!METHODS.includes(paymentMethod)) return res.status(400).json({ error: 'Payment method must be one of: ' + METHODS.join(', ') });
   const order = db.prepare('SELECT * FROM orders WHERE id=?').get(orderId);
@@ -400,23 +432,33 @@ r.post('/bills', optionalAuth, async (req, res) => {
   // NO PAYMENT WITHOUT A GENERATED BILL.
   const gen = db.prepare("SELECT * FROM bills WHERE order_id=? AND status='generated' ORDER BY id DESC LIMIT 1").get(orderId);
   if (!gen) return res.status(400).json({ error: 'Generate the bill first' });
+  // Tip recorded at payment time (the manager records it when he receives
+  // the amount). Equal splits are recomputed from the new total; by-item /
+  // custom splits keep their amounts and the tip change goes on the last
+  // person's share, so the split still adds up to the total.
+  if (tipPct != null || tipAmount != null) {
+    const newTip = tipAmount != null ? Math.max(0, parseInt(tipAmount) || 0) : Math.round(gen.subtotal * (parseFloat(tipPct) || 0) / 100);
+    const newTotal = gen.subtotal + newTip;
+    let newSplit;
+    if (gen.split_type === 'equal') newSplit = computeSplit(db, order, { splitType: 'equal', people: gen.people, tipAmount: newTip }).splitDetails;
+    else {
+      newSplit = JSON.parse(gen.split_details || '[]');
+      const delta = newTip - gen.tip;
+      if (newSplit.length) newSplit[newSplit.length - 1] = { ...newSplit[newSplit.length - 1], amount: Math.max(0, newSplit[newSplit.length - 1].amount + delta) };
+    }
+    db.prepare('UPDATE bills SET tip=?, total=?, split_details=? WHERE id=?').run(newTip, newTotal, JSON.stringify(newSplit), gen.id);
+  }
   const receiptNo = `RC-${String(db.prepare("SELECT COUNT(*) c FROM bills WHERE status='paid'").get().c + 1).padStart(4, '0')}`;
   db.prepare("UPDATE bills SET status='paid', payment_method=?, email=?, receipt_no=? WHERE id=?").run(paymentMethod, email, receiptNo, gen.id);
   db.prepare("UPDATE orders SET status='Paid', updated_at=datetime('now') WHERE id=?").run(orderId);
-  const pts = Math.floor(gen.total / 100) * parseInt(getSetting(db, 'points_per_100', '1'));
-  if (pts > 0) db.prepare('INSERT INTO points (table_id,order_id,points) VALUES (?,?,?)').run(order.table_id, orderId, pts);
   const bill = billFor(db, orderId);
-  logActivity(db, req.user, 'bill_paid', `${receiptNo} ${fmtRs(gen.total)} by ${paymentMethod}`);
+  const pts = Math.floor(bill.total / 100) * parseInt(getSetting(db, 'points_per_100', '1'));
+  if (pts > 0) db.prepare('INSERT INTO points (table_id,order_id,points) VALUES (?,?,?)').run(order.table_id, orderId, pts);
+  logActivity(db, req.user, 'bill_paid', `${receiptNo} ${fmtRs(bill.total)} by ${paymentMethod}`);
   billPaidNotifications(db, bill);
-  let emailSent = false, emailError = null;
-  if (email && process.env.SMTP_HOST) {
-    try {
-      const t = nodemailer.createTransport({ host: process.env.SMTP_HOST, port: parseInt(process.env.SMTP_PORT || '587'), secure: parseInt(process.env.SMTP_PORT || '587') === 465, auth: process.env.SMTP_USER ? { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS } : undefined });
-      await t.sendMail({ from: process.env.SMTP_FROM || 'TableServe <noreply@example.com>', to: email, subject: `Your receipt ${receiptNo} — ${getSetting(db, 'restaurant_name')}`, text: receiptText(db, bill) });
-      emailSent = true;
-    } catch (e) { emailError = String(e.message || e); }
-  } else if (email && !process.env.SMTP_HOST) emailError = 'SMTP not configured — receipt is available on screen / download instead.';
-  res.status(201).json({ ...bill, points_earned: pts, email_sent: emailSent, email_error: emailError });
+  const reviewLink = `${baseUrl(req)}/r/${req.slug}/t/${bill.order.table_code}#review`;
+  const em = email ? await sendReceiptEmail(db, bill, email, reviewLink) : { sent: false, error: null };
+  res.status(201).json({ ...bill, points_earned: pts, email_sent: em.sent, email_error: em.error, review_link: reviewLink });
 });
 // Latest bill for an order — staff (so the Bills tab can show a generated
 // bill and enable Record payment only after it exists) and guest (no auth,
@@ -441,13 +483,16 @@ r.get('/orders/:id/bill', (req, res) => {
 // Staff poll GET /notifications (the staff screen already refreshes every
 // 3s); guests poll GET /table/:code/notifications. No SMS, email or push —
 // these are live alerts inside the app.
-r.get('/notifications', auth(['owner', 'manager', 'waiter', 'cashier']), (req, res) => {
+r.get('/notifications', auth(['owner', 'manager', 'waiter', 'cashier', 'cook']), (req, res) => {
   const db = req.db;
+  checkReadyReminders(db);
   if (req.user.role === 'cashier') return res.json([]); // cashier is not a notified party
+  if (req.user.role === 'cook') return res.json(db.prepare("SELECT * FROM notifications WHERE audience='cook' ORDER BY created_at DESC, id DESC LIMIT 20").all());
   if (req.user.role === 'waiter') {
     const ids = waiterTableIds(db, req.user);
     if (!ids) return res.json(db.prepare("SELECT * FROM notifications WHERE audience='waiter' ORDER BY created_at DESC, id DESC LIMIT 20").all());
-    return res.json(db.prepare(`SELECT * FROM notifications WHERE audience='waiter' AND table_id IN (${ids.map(() => '?').join(',')}) ORDER BY created_at DESC, id DESC LIMIT 20`).all(...ids));
+    // table_id IS NULL = a broadcast to all waiters (e.g. dish unavailable).
+    return res.json(db.prepare(`SELECT * FROM notifications WHERE audience='waiter' AND (table_id IS NULL OR table_id IN (${ids.map(() => '?').join(',')})) ORDER BY created_at DESC, id DESC LIMIT 20`).all(...ids));
   }
   // owner + manager see manager alerts (bill paid) and waiter alerts (bill generated / paid)
   res.json(db.prepare("SELECT * FROM notifications WHERE audience IN ('manager','waiter') ORDER BY created_at DESC, id DESC LIMIT 20").all());
@@ -461,18 +506,40 @@ r.get('/table/:code/notifications', (req, res) => {
   if (!t) return res.status(404).json({ error: 'Table not found' });
   res.json(req.db.prepare("SELECT * FROM notifications WHERE audience='customer' AND table_id=? ORDER BY created_at DESC, id DESC LIMIT 10").all(t.id));
 });
+// Send a paid receipt to an email address, from the receipt screen after
+// payment. Returns email_sent/email_error; the UI falls back to a mailto
+// link when the server has no SMTP.
+r.post('/receipt/:id/email', async (req, res) => {
+  const b = req.db.prepare('SELECT * FROM bills WHERE id=?').get(req.params.id) || req.db.prepare('SELECT * FROM bills WHERE receipt_no=?').get(req.params.id);
+  if (!b) return res.status(404).json({ error: 'Receipt not found' });
+  const bill = billFor(req.db, b.order_id);
+  if (bill.status !== 'paid') return res.status(400).json({ error: 'The receipt is issued once the bill is paid' });
+  const reviewLink = `${baseUrl(req)}/r/${req.slug}/t/${bill.order.table_code}#review`;
+  const em = await sendReceiptEmail(req.db, bill, req.body?.email, reviewLink);
+  res.json({ email_sent: em.sent, email_error: em.error || null, review_link: reviewLink });
+});
 r.get('/receipt/:id', (req, res) => {
   const b = req.db.prepare('SELECT * FROM bills WHERE id=?').get(req.params.id) || req.db.prepare('SELECT * FROM bills WHERE receipt_no=?').get(req.params.id);
   if (!b) return res.status(404).json({ error: 'Receipt not found' });
   res.json(billFor(req.db, b.order_id));
 });
+// Reviews can be given at ANY time — no order and no paid bill needed.
+// The guest page shows this form always; the shareable link is the guest
+// table URL with #review. Only stars + comment + date are ever shown.
 r.post('/reviews', (req, res) => {
-  const { orderId, stars, comment = '' } = req.body || {};
+  const { orderId, tableCode, stars, comment = '' } = req.body || {};
   const s = parseInt(stars);
   if (!(s >= 1 && s <= 5)) return res.status(400).json({ error: 'Stars must be 1–5' });
   const order = orderId ? req.db.prepare('SELECT * FROM orders WHERE id=?').get(orderId) : null;
-  const row = req.db.prepare('INSERT INTO reviews (order_id,table_id,stars,comment) VALUES (?,?,?,?)').run(orderId || null, order?.table_id || null, s, comment);
+  const table = tableCode ? tableByCode(req.db, tableCode) : null;
+  const tableId = order?.table_id || table?.id || null;
+  const row = req.db.prepare('INSERT INTO reviews (order_id,table_id,stars,comment) VALUES (?,?,?,?)').run(orderId || null, tableId, s, comment);
   res.status(201).json(req.db.prepare('SELECT * FROM reviews WHERE id=?').get(row.lastInsertRowid));
+});
+r.get('/table/:code/reviews', (req, res) => {
+  const t = tableByCode(req.db, req.params.code);
+  if (!t) return res.status(404).json({ error: 'Table not found' });
+  res.json(req.db.prepare('SELECT stars, comment, created_at FROM reviews WHERE table_id=? ORDER BY created_at DESC, id DESC LIMIT 20').all(t.id));
 });
 
 // ---------- Guest Zone: games ----------
@@ -554,6 +621,16 @@ r.patch('/admin/dishes/:id', auth(['owner', 'manager']), (req, res) => {
   const upd = { name: b.name ?? d.name, description: b.description ?? d.description, price: b.price != null ? parseInt(b.price) : d.price, category: b.category ?? d.category, spice: b.spice ?? d.spice, veg: b.veg != null ? (b.veg ? 1 : 0) : d.veg, station: b.station ?? d.station, sizes: b.sizes ? JSON.stringify(b.sizes) : d.sizes, emoji: b.emoji ?? d.emoji, deal: b.deal ?? d.deal, available: b.available != null ? (b.available ? 1 : 0) : d.available };
   req.db.prepare('UPDATE dishes SET name=?,description=?,price=?,category=?,spice=?,veg=?,station=?,sizes=?,emoji=?,deal=?,available=? WHERE id=?').run(...Object.values(upd), d.id);
   logActivity(req.db, req.user, 'dish_edit', d.name);
+  if (d.available && !upd.available) {
+    // Item flagged unavailable: the tables whose open order contains it
+    // hear from their waiter + on their own page, and every waiter is told.
+    const tables = req.db.prepare("SELECT DISTINCT o.table_id, o.id order_id FROM orders o JOIN order_items i ON i.order_id=o.id WHERE i.dish_id=? AND o.status NOT IN ('Paid','Cancelled','Closed')").all(d.id);
+    for (const { table_id, order_id } of tables) {
+      notify(req.db, { audience: 'waiter', tableId: table_id, orderId: order_id, kind: 'dish_unavailable', message: `⚠️ ${d.name} is now unavailable — it cannot be ordered again. The open order at this table still stands.` });
+      notify(req.db, { audience: 'customer', tableId: table_id, orderId: order_id, kind: 'dish_unavailable', message: `⚠️ Sorry — ${d.name} is now unavailable and cannot be ordered again.` });
+    }
+    notify(req.db, { audience: 'waiter', tableId: null, kind: 'dish_unavailable', message: `⚠️ ${d.name} has been marked unavailable — do not take new orders for it.` });
+  }
   res.json(dishRow(req.db.prepare('SELECT * FROM dishes WHERE id=?').get(d.id)));
 });
 r.delete('/admin/dishes/:id', auth(['owner', 'manager']), (req, res) => {
@@ -713,3 +790,10 @@ app.get('*', (req, res) => {
   else res.status(503).send('TableServe frontend not built yet — run npm run build.');
 });
 app.listen(PORT, () => console.log(`TableServe v2 listening on http://localhost:${PORT} — restaurants: ${listRestaurants().map(x => x.slug).join(', ')}`));
+// Serve reminders on the server too: every 60s, check every restaurant for
+// Ready orders that have waited 5+ minutes and remind their waiter.
+setInterval(() => {
+  for (const rest of listRestaurants()) {
+    try { checkReadyReminders(openTenant(rest.slug)); } catch { /* never crash the server on a reminder */ }
+  }
+}, 60000);

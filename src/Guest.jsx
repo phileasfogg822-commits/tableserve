@@ -29,9 +29,9 @@ export default function Guest({ code, slug }) {
   const [billGen, setBillGen] = useState(null); // generated (unpaid) bill record for the current order — Pay is only enabled after it exists
   const [guestNotifs, setGuestNotifs] = useState([]); // in-app live alerts for this table (bill ready / payment received)
   const [dismissedNotifs, setDismissedNotifs] = useState([]);
-  const [splitType, setSplitType] = useState('equal');
+  const [splitType, setSplitType] = useState('none'); // 'none' = no split, one person pays the whole bill (the default)
   const [people, setPeople] = useState(2);
-  const [tipPct, setTipPct] = useState(0);
+  const [tipAmt, setTipAmt] = useState(0); // tip is an EXACT amount in Rs — never a % anywhere in the UI
   const [method, setMethod] = useState('Cash');
   const [email, setEmail] = useState('');
   const [payMsg, setPayMsg] = useState('');
@@ -180,8 +180,8 @@ export default function Guest({ code, slug }) {
   async function generateBill() {
     if (!order) return;
     try {
-      const assignments = splitType === 'by-item' ? Object.entries(assign).map(([itemId, person]) => ({ itemId: parseInt(itemId), person })) : [];
-      const b = await api(`${base}/bills/generate`, { method: 'POST', body: JSON.stringify({ orderId: order.id, splitType, people, tipPct, assignments, customAmounts: splitType === 'custom' ? customAmounts : [] }) });
+      const assignments = splitType === 'by-item' ? (order.items || []).map(i => ({ itemId: i.id, person: assign[i.id] || 1 })) : []; // every item assigned — unassigned go to Person 1, so the split always adds up to the total
+      const b = await api(`${base}/bills/generate`, { method: 'POST', body: JSON.stringify({ orderId: order.id, splitType, people: splitType === 'none' ? 1 : people, tipAmount: Math.max(0, parseInt(tipAmt) || 0), assignments, customAmounts: splitType === 'custom' ? customAmounts : [] }) });
       setBillGen(b); setPayMsg(b.already_existed ? 'Bill was already generated for this order.' : 'Bill generated — pay online in the app or cash to your waiter.');
     } catch (e) { setPayMsg(e.message); }
   }
@@ -268,7 +268,7 @@ export default function Guest({ code, slug }) {
   if (err) return <div className="wrap"><h1>TableServe</h1><p className="err">{err}</p><p>Check the QR code — the table code should look like T07.</p><a href="/">← Home</a></div>;
   if (!table) return <div className="wrap"><p>Loading {code}…</p></div>;
 
-  const tip = order ? Math.round(order.subtotal * tipPct / 100) : 0;
+  const tip = Math.max(0, parseInt(tipAmt) || 0); // exact Rs tip — never a %
   const splitEach = order ? Math.round((order.subtotal + tip) / people) : 0;
   // Dishes in the selected category (for the count label + the chips).
   const catCount = cat === 'All' ? menu.dishes.length : menu.dishes.filter(d => d.category === cat).length;
@@ -280,6 +280,7 @@ export default function Guest({ code, slug }) {
   function splitPreview() {
     if (!order) return [];
     const total = order.subtotal + tip;
+    if (splitType === 'none') return [{ person: 1, amount: total }]; // one person pays the whole bill
     if (splitType === 'equal') { const base = Math.floor(total / people); return Array.from({ length: people }, (_, i) => ({ person: i + 1, amount: i === people - 1 ? total - base * (people - 1) : base })); }
     if (splitType === 'by-item') {
       const per = Array.from({ length: people }, () => 0);
@@ -295,9 +296,6 @@ export default function Guest({ code, slug }) {
     <div className="wrap guest">
       <header className="app-header">
         <div className="brand"><span className="logo-badge">🍽️</span><b>TableServe</b></div>
-        <div className="header-actions">
-          <button className="cart-btn" onClick={() => { setTab('menu'); setTimeout(() => document.getElementById('cart')?.scrollIntoView({ behavior: 'smooth' }), 50); }}>Cart <span className="cart-count">{cartCount}</span></button>
-        </div>
       </header>
       <div className="guest-head">
         <div><h1>{table.name}</h1><p className="muted">{menu.restaurant || 'TableServe'} · Har table par website — no app, no login</p></div>
@@ -325,12 +323,12 @@ export default function Guest({ code, slug }) {
         <div className="hero-search"><span>🔍</span><input placeholder="Search restaurants, dishes, or cuisines" value={q} onChange={e => setQ(e.target.value)} aria-label="Search dishes" /></div>
       </section>
 
-      {/* Compact tabs — small, one line, directly above the categories. */}
+      {/* Compact tabs — small, one line, directly above the categories.
+          Exactly 3 buttons: the cart lives ONLY in the bottom navigation. */}
       <nav className="tabs compact">
         <button className={tab === 'menu' ? 'on' : ''} onClick={() => setTab('menu')}>🍴 Menu</button>
         <button className={tab === 'zone' ? 'on' : ''} onClick={() => setTab('zone')}>🎮 Guest Zone</button>
         <button className={tab === 'bill' ? 'on' : ''} onClick={() => setTab('bill')}>🧾 Bill & Pay</button>
-        <span className="cart-badge">🛒 {cartCount} · {rs(cartTotal)}</span>
       </nav>
 
       <div className="section-head"><h2>Quick Picks</h2><span className="muted count-label">{catCount} dish{catCount === 1 ? '' : 'es'}</span></div>
@@ -399,7 +397,7 @@ export default function Guest({ code, slug }) {
             <p className="muted">Step 1 — generate your bill first. The waiter can also generate it for you — or tap 🧾 Ask for Bill above and the waiter will come.</p>
             <label>Split:
               <select value={splitType} onChange={e => setSplitType(e.target.value)}>
-                <option value="equal">Equal split</option><option value="by-item">By item</option><option value="custom">Custom amounts</option>
+                <option value="none">No split — pay full</option><option value="equal">Equal split</option><option value="by-item">By item</option><option value="custom">Custom amounts</option>
               </select></label>
             {splitType === 'equal' && <label>People: <input type="number" min="1" max="12" value={people} onChange={e => setPeople(parseInt(e.target.value) || 1)} /> → {rs(splitEach)} each <span className="muted">(defaults to the table's {table?.seats || ''} seats)</span></label>}
             {splitType === 'custom' && <div>
@@ -415,10 +413,7 @@ export default function Guest({ code, slug }) {
             </div>) : <p className="muted">No items in this category — tap All above to see everything.</p>}
             {splitType === 'by-item' && <p className="muted">Assign each dish to a person above — unassigned dishes go to Person 1.</p>}
             <p><b>Split preview:</b> {splitPreview().map(s => `Person ${s.person}: ${rs(s.amount)}`).join(' · ')}</p>
-            <label>Tip:
-              <select value={tipPct} onChange={e => setTipPct(parseInt(e.target.value))}>
-                <option value="0">No tip</option><option value="5">5%</option><option value="10">10%</option><option value="15">15%</option>
-              </select> → {rs(tip)}</label>
+            <label>Tip: Rs <input type="number" min="0" value={tipAmt} style={{ width: 90 }} onChange={e => setTipAmt(Math.max(0, parseInt(e.target.value) || 0))} /> <span className="muted">(exact amount, not a %)</span></label>
             <p><b>Total: {rs(order.subtotal + tip)}</b></p>
             <button className="btn primary big" onClick={generateBill}>🧾 Generate bill — {rs(order.subtotal + tip)}</button>
             <p className="muted">Generate bill — creates your bill. No money is taken yet.</p>
@@ -441,7 +436,7 @@ export default function Guest({ code, slug }) {
               {billGen.order.items.map((it, i) => <tr key={i}><td>{it.name}{it.size ? ` (${it.size})` : ''}</td><td>{it.qty}</td><td>{rs(it.price)}</td><td>{rs(it.price * it.qty)}</td></tr>)}
             </tbody>
           </table>
-          <p>Subtotal: {rs(billGen.subtotal)}<br />Tip: {rs(billGen.tip)}<br />Split: {billGen.split_type} ({billGen.people} {billGen.people === 1 ? 'person' : 'people'}){billGen.split_details.map(s => <span key={s.person}><br />Person {s.person}: {rs(s.amount)}</span>)}</p>
+          <p>Subtotal: {rs(billGen.subtotal)}<br />Tip: {rs(billGen.tip)}<br />Split: {billGen.split_type === 'none' ? 'No split — paid in full' : `${billGen.split_type} (${billGen.people} ${billGen.people === 1 ? 'person' : 'people'})`}{billGen.split_type !== 'none' && billGen.split_details.map(s => <span key={s.person}><br />Person {s.person}: {rs(s.amount)}</span>)}</p>
           <p className="bill-total">TOTAL: {rs(billGen.total)}</p>
           {billGen.status === 'paid'
             ? <p>✅ Paid by {billGen.payment_method} · Receipt <b>{billGen.receipt_no}</b></p>

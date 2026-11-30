@@ -41,7 +41,7 @@ CREATE TABLE IF NOT EXISTS dishes (id INTEGER PRIMARY KEY AUTOINCREMENT, name TE
 CREATE TABLE IF NOT EXISTS orders (id INTEGER PRIMARY KEY AUTOINCREMENT, order_no TEXT UNIQUE NOT NULL, table_id INTEGER NOT NULL REFERENCES tables(id), guest_name TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'New', notes TEXT DEFAULT '', subtotal INTEGER NOT NULL DEFAULT 0, ready_at TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')));
 CREATE TABLE IF NOT EXISTS order_items (id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL REFERENCES orders(id), dish_id INTEGER, name TEXT NOT NULL, price INTEGER NOT NULL, qty INTEGER NOT NULL DEFAULT 1, size TEXT DEFAULT '', station TEXT DEFAULT 'Fry', status TEXT NOT NULL DEFAULT 'New', notes TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS calls (id INTEGER PRIMARY KEY AUTOINCREMENT, table_id INTEGER NOT NULL REFERENCES tables(id), kind TEXT NOT NULL DEFAULT 'help', status TEXT NOT NULL DEFAULT 'open', created_at TEXT NOT NULL DEFAULT (datetime('now')), resolved_at TEXT);
-CREATE TABLE IF NOT EXISTS bills (id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL REFERENCES orders(id), receipt_no TEXT UNIQUE, split_type TEXT NOT NULL DEFAULT 'equal', people INTEGER NOT NULL DEFAULT 1, split_details TEXT DEFAULT '[]', subtotal INTEGER NOT NULL, tip INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL, payment_method TEXT, email TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'generated', created_at TEXT NOT NULL DEFAULT (datetime('now')));
+CREATE TABLE IF NOT EXISTS bills (id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL REFERENCES orders(id), receipt_no TEXT UNIQUE, split_type TEXT NOT NULL DEFAULT 'equal', people INTEGER NOT NULL DEFAULT 1, split_details TEXT DEFAULT '[]', split_meta TEXT DEFAULT '{}', subtotal INTEGER NOT NULL, tip INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL, payment_method TEXT, email TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'generated', created_at TEXT NOT NULL DEFAULT (datetime('now')));
 CREATE TABLE IF NOT EXISTS notifications (id INTEGER PRIMARY KEY AUTOINCREMENT, audience TEXT NOT NULL, table_id INTEGER, order_id INTEGER, bill_id INTEGER, kind TEXT NOT NULL, message TEXT NOT NULL, is_read INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now')));
 CREATE TABLE IF NOT EXISTS reviews (id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER, table_id INTEGER, stars INTEGER NOT NULL, comment TEXT DEFAULT '', created_at TEXT NOT NULL DEFAULT (datetime('now')));
 CREATE TABLE IF NOT EXISTS points (id INTEGER PRIMARY KEY AUTOINCREMENT, table_id INTEGER NOT NULL, order_id INTEGER, points INTEGER NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')));
@@ -135,8 +135,8 @@ export function migrateBills(db) {
   const receiptNotNull = cols.find(c => c.name === 'receipt_no')?.notnull === 1;
   if (hasStatus && !receiptNotNull) return;
   db.exec(`
-    CREATE TABLE bills_new (id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL REFERENCES orders(id), receipt_no TEXT UNIQUE, split_type TEXT NOT NULL DEFAULT 'equal', people INTEGER NOT NULL DEFAULT 1, split_details TEXT DEFAULT '[]', subtotal INTEGER NOT NULL, tip INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL, payment_method TEXT, email TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'generated', created_at TEXT NOT NULL DEFAULT (datetime('now')));
-    INSERT INTO bills_new (id,order_id,receipt_no,split_type,people,split_details,subtotal,tip,total,payment_method,email,status,created_at) SELECT id,order_id,receipt_no,split_type,people,split_details,subtotal,tip,total,payment_method,email,'paid',created_at FROM bills;
+    CREATE TABLE bills_new (id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL REFERENCES orders(id), receipt_no TEXT UNIQUE, split_type TEXT NOT NULL DEFAULT 'equal', people INTEGER NOT NULL DEFAULT 1, split_details TEXT DEFAULT '[]', split_meta TEXT DEFAULT '{}', subtotal INTEGER NOT NULL, tip INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL, payment_method TEXT, email TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'generated', created_at TEXT NOT NULL DEFAULT (datetime('now')));
+    INSERT INTO bills_new (id,order_id,receipt_no,split_type,people,split_details,split_meta,subtotal,tip,total,payment_method,email,status,created_at) SELECT id,order_id,receipt_no,split_type,people,split_details,'{}',subtotal,tip,total,payment_method,email,'paid',created_at FROM bills;
     DROP TABLE bills;
     ALTER TABLE bills_new RENAME TO bills;
   `);
@@ -170,6 +170,11 @@ export function openTenant(slug) {
     // 5-minute serve reminder is measured from it.
     const orderCols = db.prepare('PRAGMA table_info(orders)').all().map(c => c.name);
     if (!orderCols.includes('ready_at')) db.exec('ALTER TABLE orders ADD COLUMN ready_at TEXT');
+    // Bills gained split_meta (the by-item assignments / custom amounts the
+    // bill was generated with) — a manager editing a bill can Regenerate
+    // it from the current order with the same split choices.
+    const billCols = db.prepare('PRAGMA table_info(bills)').all().map(c => c.name);
+    if (billCols.length && !billCols.includes('split_meta')) db.exec("ALTER TABLE bills ADD COLUMN split_meta TEXT DEFAULT '{}'");
     // Normalise any v1 role names stored in an imported DB.
     db.prepare("UPDATE users SET role='owner' WHERE role='admin'").run();
     db.prepare("UPDATE users SET role='waiter' WHERE role='staff'").run();

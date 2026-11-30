@@ -47,8 +47,8 @@ export function drawBillToCanvas(canvas, bill, restaurant, reviewLink) {
   rows.push({ kind: 'rule' });
   pair('Subtotal', rs(bill.subtotal), 28);
   pair('Tip', rs(bill.tip), 28);
-  text(`Split: ${bill.split_type} (${bill.people} ${bill.people === 1 ? 'person' : 'people'})`, 26, { color: MUTED });
-  for (const s of (bill.split_details || [])) pair(`Person ${s.person}`, rs(s.amount), 26, { color: MUTED });
+  text(bill.split_type === 'none' ? 'Split: No split — paid in full' : `Split: ${bill.split_type} (${bill.people} ${bill.people === 1 ? 'person' : 'people'})`, 26, { color: MUTED });
+  if (bill.split_type !== 'none') for (const s of (bill.split_details || [])) pair(`Person ${s.person}`, rs(s.amount), 26, { color: MUTED });
   gap(10);
   pair('TOTAL', rs(bill.total), 42, { bold: true });
   gap(10);
@@ -121,7 +121,7 @@ const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').
 // any browser, prints cleanly, keeps every line of the bill.
 export function billToHtml(bill, restaurant, reviewLink) {
   const itemRows = bill.order.items.map((it) => `<tr><td>${esc(it.name)}${it.size ? ` (${esc(it.size)})` : ''}</td><td>${it.qty}</td><td>${rs(it.price)}</td><td>${rs(it.price * it.qty)}</td></tr>`).join('');
-  const splitRows = (bill.split_details || []).map((s) => `<tr><td>Person ${s.person}</td><td></td><td></td><td>${rs(s.amount)}</td></tr>`).join('');
+  const splitRows = bill.split_type === 'none' ? '' : (bill.split_details || []).map((s) => `<tr><td>Person ${s.person}</td><td></td><td></td><td>${rs(s.amount)}</td></tr>`).join('');
   const status = bill.status === 'paid'
     ? `<p class="paid">✅ Paid by ${esc(bill.payment_method)} · Receipt <b>${esc(bill.receipt_no)}</b></p>`
     : '<p class="unpaid">⏳ Unpaid — waiting for payment. Pay online in the app, or cash to your waiter.</p>';
@@ -133,7 +133,7 @@ export function billToHtml(bill, restaurant, reviewLink) {
 <h2>Table ${esc(bill.order.table_code)} · Order ${esc(bill.order.order_no)}</h2>
 <p class="muted">${esc(new Date(bill.created_at).toLocaleString('en-PK'))}</p>
 <table><thead><tr><th>Item</th><th>Qty</th><th>Unit</th><th>Total</th></tr></thead><tbody>${itemRows}</tbody></table>
-<p>Subtotal: ${rs(bill.subtotal)}<br>Tip: ${rs(bill.tip)}<br>Split: ${esc(bill.split_type)} (${bill.people} ${bill.people === 1 ? 'person' : 'people'})</p>
+<p>Subtotal: ${rs(bill.subtotal)}<br>Tip: ${rs(bill.tip)}<br>Split: ${bill.split_type === 'none' ? 'No split — paid in full' : `${esc(bill.split_type)} (${bill.people} ${bill.people === 1 ? 'person' : 'people'})`}</p>
 <table><tbody>${splitRows}</tbody></table>
 <p class="total">TOTAL: ${rs(bill.total)}</p>
 ${status}

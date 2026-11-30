@@ -29,10 +29,21 @@ export default function Staff({ user, slug, onLogout }) {
   const [qr, setQr] = useState({});
   const [newDish, setNewDish] = useState({ name: '', price: '', category: 'Main', spice: 'Mild', veg: true, station: 'Fry', emoji: '🍽️', description: '' });
   const [newTable, setNewTable] = useState({ code: '', name: '', seats: 4 });
-  const [billForm, setBillForm] = useState({ orderId: '', splitType: 'equal', people: 2, tipPct: 10, method: 'Cash' });
+  const [billForm, setBillForm] = useState({ orderId: '', splitType: 'none', people: 2, tipAmt: 0, method: 'Cash' }); // 'none' = no split, one person pays the whole bill (the default); tip is an exact Rs amount, never a %
   const [billGen, setBillGen] = useState(null); // the generated bill record for the selected order (status 'generated' = unpaid, 'paid' = paid)
   const [notifs, setNotifs] = useState([]); // in-app live alerts: bill generated / bill paid (no SMS/email/push)
   const isOwnerManager = user.role === 'owner' || user.role === 'manager';
+  // --- Manager order edits (owner + manager only) ---
+  const [editOrderId, setEditOrderId] = useState(null); // order open in the editor (Orders tab, or jumped to from a floor table)
+  const [editName, setEditName] = useState('');
+  const [editNotes, setEditNotes] = useState('');
+  const [editAddDish, setEditAddDish] = useState('');
+  const [editAddSize, setEditAddSize] = useState('');
+  const [editAddQty, setEditAddQty] = useState(1);
+  const [editMsg, setEditMsg] = useState('');
+  // --- Manager bill edits (owner + manager only, unpaid generated bills) ---
+  const [billEdit, setBillEdit] = useState(null); // { tipAmt, splitType, people, assign: {itemId: person}, custom: [] }
+  const [billEditMsg, setBillEditMsg] = useState('');
   // Everyone with a Bills tab can record a payment: the manager records it
   // (and the tip, if any) when he receives the amount; cashier and waiter
   // too. Split / people are decided at GENERATION, not at payment.
@@ -79,6 +90,17 @@ export default function Staff({ user, slug, onLogout }) {
     if (!billForm.orderId) { setBillGen(null); return; }
     api(`${base}/bills/order/${billForm.orderId}`).then(b => setBillGen(b)).catch(() => setBillGen(null));
   }, [billForm.orderId]);
+  // Open the bill-edit form when an unpaid generated bill is selected
+  // (owner/manager only) — prefilled from the bill, including its by-item
+  // assignments so editing only the tip never loses the split.
+  useEffect(() => {
+    if (!billGen || billGen.status !== 'generated' || !isOwnerManager) { setBillEdit(null); return; }
+    const meta = billGen.split_meta || {};
+    const assign = {};
+    (meta.assignments || []).forEach(a => { assign[a.itemId] = a.person; });
+    setBillEdit({ tipAmt: String(billGen.tip ?? 0), splitType: billGen.split_type, people: billGen.people, assign, custom: (meta.customAmounts || []).slice() });
+    setBillEditMsg('');
+  }, [billGen?.id, billGen?.status]);
   async function dismissNotif(id) { try { await api(`${base}/notifications/${id}/read`, { method: 'PATCH' }); setNotifs(n => n.map(x => x.id === id ? { ...x, is_read: 1 } : x)); } catch {} }
 
   async function setOrderStatus(id, status) { try { await api(`${base}/orders/${id}/status`, { method: 'PATCH', body: JSON.stringify({ status }) }); setMsg(`Order → ${status}`); load(); } catch (e) { setMsg(e.message); } }
@@ -103,7 +125,7 @@ export default function Staff({ user, slug, onLogout }) {
   async function payBill() {
     if (!billGen || billGen.status !== 'generated') { setMsg('Generate the bill first'); return; }
     try {
-      const b = await api(`${base}/bills`, { method: 'POST', body: JSON.stringify({ orderId: parseInt(billForm.orderId), paymentMethod: billForm.method, tipPct: parseInt(billForm.tipPct) }) });
+      const b = await api(`${base}/bills`, { method: 'POST', body: JSON.stringify({ orderId: parseInt(billForm.orderId), paymentMethod: billForm.method, tipAmount: Math.max(0, parseInt(billForm.tipAmt) || 0) }) });
       setMsg(`Paid ${rs(b.total)} by ${b.method || billForm.method} — receipt ${b.receipt_no}. ${b.points_earned} points earned. Close the order to free the table.`);
       setBillGen(b);
       load();
@@ -142,13 +164,83 @@ export default function Staff({ user, slug, onLogout }) {
   async function generateBill() {
     if (!billForm.orderId) { setMsg('Choose an open order first'); return; }
     try {
-      const b = await api(`${base}/bills/generate`, { method: 'POST', body: JSON.stringify({ orderId: parseInt(billForm.orderId), splitType: billForm.splitType, people: parseInt(billForm.people), tipPct: parseInt(billForm.tipPct) }) });
+      const b = await api(`${base}/bills/generate`, { method: 'POST', body: JSON.stringify({ orderId: parseInt(billForm.orderId), splitType: billForm.splitType, people: billForm.splitType === 'none' ? 1 : parseInt(billForm.people), tipAmount: Math.max(0, parseInt(billForm.tipAmt) || 0) }) });
       setBillGen(b);
       setMsg(b.already_existed ? 'Bill was already generated for this order.' : `Bill generated — ${rs(b.total)}. No payment taken yet.`);
       load();
     } catch (e) { setMsg(e.message); }
   }
 
+  // --- Manager order edits (owner + manager only) ---
+  // Each change is its own API call, so every edit is logged separately
+  // in the activity log. Changing items sends a Ready/Served order back
+  // to Preparing and voids an unpaid generated bill (the server says so
+  // in the response) — the bill must be generated again.
+  function openOrderEditor(o) {
+    setEditOrderId(o.id); setEditName(o.guest_name || ''); setEditNotes(o.notes || '');
+    setEditAddDish(''); setEditAddSize(''); setEditAddQty(1); setEditMsg('');
+  }
+  function editNote(o) {
+    const bits = [];
+    if (o.reopened) bits.push('order back to Preparing — kitchen notified');
+    if (o.bill_voided) bits.push('unpaid bill voided — generate it again');
+    return bits.join(' · ');
+  }
+  async function editAddItem(orderId) {
+    if (!editAddDish) { setEditMsg('Pick a dish first'); return; }
+    const d = menuDishes.find(x => String(x.id) === String(editAddDish));
+    try {
+      const o = await api(`${base}/orders/${orderId}/items`, { method: 'POST', body: JSON.stringify({ dishId: parseInt(editAddDish), qty: parseInt(editAddQty) || 1, size: editAddSize || d?.sizes?.[0]?.label }) });
+      setEditMsg(`Added ${editAddQty}× ${d?.name} to ${o.order_no}.${editNote(o) ? ' ' + editNote(o) + '.' : ''}`);
+      setEditAddQty(1); load();
+    } catch (e) { setEditMsg(e.message); }
+  }
+  async function editItemQty(itemId, qty) {
+    try { const o = await api(`${base}/order-items/${itemId}`, { method: 'PATCH', body: JSON.stringify({ qty }) }); setEditMsg(`Quantity changed.${editNote(o) ? ' ' + editNote(o) + '.' : ''}`); load(); }
+    catch (e) { setEditMsg(e.message); }
+  }
+  async function editItemSize(itemId, size) {
+    try { const o = await api(`${base}/order-items/${itemId}`, { method: 'PATCH', body: JSON.stringify({ size }) }); setEditMsg(`Size changed.${editNote(o) ? ' ' + editNote(o) + '.' : ''}`); load(); }
+    catch (e) { setEditMsg(e.message); }
+  }
+  async function editRemoveItem(itemId, name) {
+    if (!confirm(`Remove ${name} from this order?`)) return;
+    try { const o = await api(`${base}/order-items/${itemId}`, { method: 'DELETE' }); setEditMsg(`Removed ${name}.${editNote(o) ? ' ' + editNote(o) + '.' : ''}`); load(); }
+    catch (e) { setEditMsg(e.message); }
+  }
+  async function editSaveDetails(orderId) {
+    try { await api(`${base}/orders/${orderId}`, { method: 'PATCH', body: JSON.stringify({ guestName: editName, notes: editNotes }) }); setEditMsg('Order details saved.'); load(); }
+    catch (e) { setEditMsg(e.message); }
+  }
+  // --- Manager bill edits (owner + manager only, unpaid generated bills) ---
+  async function saveBillEdit() {
+    if (!billGen || !billEdit) return;
+    const body = { splitType: billEdit.splitType, people: billEdit.splitType === 'none' ? 1 : (parseInt(billEdit.people) || 1), tipAmount: Math.max(0, parseInt(billEdit.tipAmt) || 0) };
+    if (billEdit.splitType === 'by-item') body.assignments = billGen.order.items.map(i => ({ itemId: i.id, person: billEdit.assign[i.id] || 1 })); // every item assigned — unassigned go to Person 1, so the split always adds up to the total
+    if (billEdit.splitType === 'custom') body.customAmounts = billEdit.custom;
+    try {
+      const b = await api(`${base}/bills/${billGen.id}`, { method: 'PATCH', body: JSON.stringify(body) });
+      setBillGen(b); setBillEditMsg(`Bill updated — new total ${rs(b.total)}. The customer sees it on their page.`);
+      load();
+    } catch (e) { setBillEditMsg(e.message); }
+  }
+  async function regenerateBill() {
+    if (!billGen) return;
+    try {
+      const b = await api(`${base}/bills/${billGen.id}`, { method: 'PATCH', body: JSON.stringify({ regenerate: true }) });
+      setBillGen(b); setBillEditMsg(`Bill regenerated from the current order — ${rs(b.total)}.`);
+      load();
+    } catch (e) { setBillEditMsg(e.message); }
+  }
+  async function voidBill() {
+    if (!billGen) return;
+    if (!confirm(`Void this unpaid bill (${rs(billGen.total)})? It will need to be generated again.`)) return;
+    try {
+      await api(`${base}/bills/${billGen.id}/void`, { method: 'POST' });
+      setBillGen(null); setBillEdit(null); setBillEditMsg('Bill voided — generate a fresh one from the new total.');
+      load();
+    } catch (e) { setBillEditMsg(e.message); }
+  }
   async function addUser() {
     try { await api(`${base}/admin/users`, { method: 'POST', body: JSON.stringify(newUser) }); setNewUser({ username: '', password: '', name: '', role: 'waiter' }); setMsg('User created'); load(); }
     catch (e) { setMsg(e.message); }
@@ -220,7 +312,8 @@ export default function Staff({ user, slug, onLogout }) {
             {selTable.order.ready_overdue && <p>🔴 <b>Ready {selTable.order.ready_min} min — serve it now!</b></p>}
             {selTable.order.items.map(i => <p key={i.id}>{i.qty}× {i.name}{i.size ? ` (${i.size})` : ''} — {rs(i.price * i.qty)} · {i.status}</p>)}
             {(() => { const a = nextOrderAction(selTable.order); return a ? <button className="btn" onClick={() => setOrderStatus(selTable.order.id, a.status)}>{a.label}</button> : null; })()}{' '}
-            {selTable.order.status === 'Served' && <button className="btn" onClick={() => billOrder(selTable.order)}>Bill this table →</button>}
+            {selTable.order.status === 'Served' && <button className="btn" onClick={() => billOrder(selTable.order)}>Bill this table →</button>}{' '}
+            {isOwnerManager && <button className="btn" onClick={() => { openOrderEditor(selTable.order); setTab('orders'); }}>✏️ Edit order</button>}
           </> : <p>No open order — this table is free for a new order.</p>}
           {(user.role === 'owner' || user.role === 'manager' || user.role === 'waiter') && <div>
             <h3>📝 Take order at this table</h3>
@@ -255,7 +348,38 @@ export default function Staff({ user, slug, onLogout }) {
 
       {tab === 'orders' && <div className="card"><h3>Open orders — one per table (latest 50)</h3>
         <p className="muted">A table never has a queue: a second order at the same table is added to its one open order. Paid / Closed / Cancelled orders are in History below, and in the daily report.</p>
-        {activeOrders.length ? activeOrders.map(o => { const a = nextOrderAction(o); return <p key={o.id}>{o.order_no} · {o.table_code} · <span className={`pill ${o.status}`}>{o.status}</span> · {rs(o.subtotal)} · {new Date(o.created_at).toLocaleString()} · {o.items.map(i => `${i.qty}× ${i.name}`).join(', ')} {a && <button className="btn small" onClick={() => setOrderStatus(o.id, a.status)}>{a.label}</button>} {o.status === 'Served' && <button className="btn small" onClick={() => billOrder(o)}>Bill →</button>}</p>; }) : <p className="muted">No open orders.</p>}
+        {isOwnerManager && editOrderId && (() => { const o = orders.find(x => x.id === editOrderId); if (!o) return null; return (
+          <div className="card">
+            <h3>✏️ Edit {o.order_no} — {o.table_code} ({o.status}) · {rs(o.subtotal)}</h3>
+            <p className="muted">If the customer needs a change: add a dish, change a quantity or size, remove a line, or edit the name/notes. Changing items sends a Ready/Served order back to Preparing (kitchen + waiter are notified) and voids an unpaid generated bill — generate it again afterwards. Every change is written to the Activity Log.</p>
+            {o.items.map(i => { const d = menuDishes.find(x => x.id === i.dish_id); return (
+              <div key={i.id} className="cart-row">
+                <span>{i.qty}× {i.name}{i.size ? ` (${i.size})` : ''} — {rs(i.price * i.qty)}</span>
+                <span>
+                  <button className="btn small" onClick={() => editItemQty(i.id, i.qty - 1)} disabled={i.qty <= 1}>−</button>{' '}
+                  <button className="btn small" onClick={() => editItemQty(i.id, i.qty + 1)}>+</button>{' '}
+                  {d?.sizes?.length > 1 && <select value={i.size} onChange={e => editItemSize(i.id, e.target.value)}>{d.sizes.map(s => <option key={s.label} value={s.label}>{s.label}{s.add ? ` (+${rs(s.add)})` : ''}</option>)}</select>}{' '}
+                  <button className="btn small" onClick={() => editRemoveItem(i.id, i.name)}>Remove</button>
+                </span>
+              </div>); })}
+            <div>
+              <select value={editAddDish} onChange={e => { setEditAddDish(e.target.value); const d = menuDishes.find(x => String(x.id) === e.target.value); setEditAddSize(d?.sizes?.[0]?.label || ''); }}>
+                <option value="">— add a dish —</option>
+                {menuDishes.map(d => <option key={d.id} value={d.id}>{d.name} — {rs(d.price)}</option>)}
+              </select>{' '}
+              {(() => { const d = menuDishes.find(x => String(x.id) === String(editAddDish)); return d?.sizes?.length ? <select value={editAddSize} onChange={e => setEditAddSize(e.target.value)}>{d.sizes.map(s => <option key={s.label} value={s.label}>{s.label}{s.add ? ` (+${rs(s.add)})` : ''}</option>)}</select> : null; })()}{' '}
+              <input type="number" min="1" max="20" value={editAddQty} style={{ width: 70 }} onChange={e => setEditAddQty(parseInt(e.target.value) || 1)} />{' '}
+              <button className="btn primary" onClick={() => editAddItem(o.id)}>Add to order</button>
+            </div>
+            <div>
+              <input placeholder="Guest name" value={editName} onChange={e => setEditName(e.target.value)} />{' '}
+              <input placeholder="Notes for the kitchen" value={editNotes} onChange={e => setEditNotes(e.target.value)} />{' '}
+              <button className="btn" onClick={() => editSaveDetails(o.id)}>Save details</button>
+            </div>
+            {editMsg && <p className="ok">{editMsg}</p>}
+            <button className="btn" onClick={() => setEditOrderId(null)}>Close editor</button>
+          </div>); })()}
+        {activeOrders.length ? activeOrders.map(o => { const a = nextOrderAction(o); return <p key={o.id}>{o.order_no} · {o.table_code} · <span className={`pill ${o.status}`}>{o.status}</span> · {rs(o.subtotal)} · {new Date(o.created_at).toLocaleString()} · {o.items.map(i => `${i.qty}× ${i.name}`).join(', ')} {a && <button className="btn small" onClick={() => setOrderStatus(o.id, a.status)}>{a.label}</button>} {o.status === 'Served' && <button className="btn small" onClick={() => billOrder(o)}>Bill →</button>} {isOwnerManager && <button className="btn small" onClick={() => openOrderEditor(o)}>✏️ Edit</button>}</p>; }) : <p className="muted">No open orders.</p>}
         <h3>History — paid / closed / cancelled</h3>
         {historyOrders.length ? historyOrders.map(o => <p key={o.id}>{o.order_no} · {o.table_code} · <span className={`pill ${o.status}`}>{o.status}</span> · {rs(o.subtotal)} · {new Date(o.created_at).toLocaleString()} · {o.items.map(i => `${i.qty}× ${i.name}`).join(', ')}</p>) : <p className="muted">Nothing in history yet.</p>}
       </div>}
@@ -286,12 +410,12 @@ export default function Staff({ user, slug, onLogout }) {
 
       {tab === 'bills' && <div className="card"><h3>Billing — generate a bill first, then record the payment (no gateway, no card capture)</h3>
         <label>Order: <select value={billForm.orderId} onChange={e => { const o = activeOrders.find(x => String(x.id) === e.target.value); const t = o ? floor.find(x => x.code === o.table_code) : null; setBillForm({ ...billForm, orderId: e.target.value, people: t?.seats || billForm.people }); setBillGen(null); }}><option value="">— choose open order —</option>{activeOrders.map(o => <option key={o.id} value={o.id}>{o.order_no} · {o.table_code} · {rs(o.subtotal)}</option>)}</select></label>
-        {isOwnerManager && <p className="muted">Owner / manager view: you generate the bill, and you record the payment (and the tip, if any) when you receive the amount. Split and people are decided when the bill is generated — by the waiter or the customer — not here.</p>}
+        {isOwnerManager && <p className="muted">Owner / manager view: you generate the bill (no split, no tip), and you record the payment (and the tip, if any) when you receive the amount. Change the tip or the split afterwards with Edit bill below.</p>}
         {!isOwnerManager && <>
-          <label>Split: <select value={billForm.splitType} onChange={e => setBillForm({ ...billForm, splitType: e.target.value })}><option value="equal">Equal</option><option value="by-item">By item</option><option value="custom">Custom</option></select></label>
-          <label>People: <input type="number" min="1" value={billForm.people} onChange={e => setBillForm({ ...billForm, people: e.target.value })} /></label>
+          <label>Split: <select value={billForm.splitType} onChange={e => setBillForm({ ...billForm, splitType: e.target.value })}><option value="none">No split — pay full</option><option value="equal">Equal</option><option value="by-item">By item</option><option value="custom">Custom</option></select></label>
+          {billForm.splitType !== 'none' && <label>People: <input type="number" min="1" value={billForm.people} onChange={e => setBillForm({ ...billForm, people: e.target.value })} /></label>}
         </>}
-        <label>Tip % (recorded with the payment): <select value={billForm.tipPct} onChange={e => setBillForm({ ...billForm, tipPct: e.target.value })}><option value="0">0%</option><option value="5">5%</option><option value="10">10%</option><option value="15">15%</option></select></label>
+        <label>Tip (Rs, recorded with the payment): <input type="number" min="0" value={billForm.tipAmt} style={{ width: 90 }} onChange={e => setBillForm({ ...billForm, tipAmt: Math.max(0, parseInt(e.target.value) || 0) })} /></label>
         <label>Method: <select value={billForm.method} onChange={e => setBillForm({ ...billForm, method: e.target.value })}>{METHODS.map(m => <option key={m}>{m}</option>)}</select></label>
         <div>
           <button className="btn" onClick={generateBill}>🧾 Generate bill</button>
@@ -302,7 +426,7 @@ export default function Staff({ user, slug, onLogout }) {
         {billGen && <div className="card receipt" id="bill-preview">
           <h3>Bill — {billGen.order.order_no} · Table {billGen.order.table_code} · {billGen.status === 'paid' ? `✅ Paid — receipt ${billGen.receipt_no}` : '🕐 Generated — unpaid'}</h3>
           {billGen.order.items.map(i => <p key={i.id}>{i.qty}× {i.name}{i.size ? ` (${i.size})` : ''} — {rs(i.price * i.qty)}</p>)}
-          <p>Subtotal: {rs(billGen.subtotal)}<br />Tip: {rs(billGen.tip)}<br /><b>Total: {rs(billGen.total)}</b><br />Split: {billGen.split_type} ({billGen.people} {billGen.people === 1 ? 'person' : 'people'}){billGen.split_details.map(s => <span key={s.person}><br />Person {s.person}: {rs(s.amount)}</span>)}{billGen.status === 'paid' && <><br />Payment: {billGen.payment_method}</>}</p>
+          <p>Subtotal: {rs(billGen.subtotal)}<br />Tip: {rs(billGen.tip)}<br /><b>Total: {rs(billGen.total)}</b><br />Split: {billGen.split_type === 'none' ? 'No split — paid in full' : `${billGen.split_type} (${billGen.people} ${billGen.people === 1 ? 'person' : 'people'})`}{billGen.split_type !== 'none' && billGen.split_details.map(s => <span key={s.person}><br />Person {s.person}: {rs(s.amount)}</span>)}{billGen.status === 'paid' && <><br />Payment: {billGen.payment_method}</>}</p>
           <button className="btn" onClick={() => window.print()}>🖨️ Print bill</button>
           {billGen.status === 'paid' && <>
             <button className="btn" onClick={emailBillReceipt}>✉️ Email receipt</button>{' '}
@@ -310,6 +434,27 @@ export default function Staff({ user, slug, onLogout }) {
             <p className="muted">WhatsApp opens your own WhatsApp to send it — the app does not send messages by itself.</p>
           </>}
         </div>}
+        {isOwnerManager && billGen && billGen.status === 'generated' && billEdit && <div className="card">
+          <h3>✏️ Edit this bill (unpaid)</h3>
+          <p className="muted">Change the tip or the split, regenerate it from the current order, or void it. The customer sees the updated bill on their page within seconds. Paid bills can't be edited — they are final for accounting.</p>
+          <label>Tip (Rs): <input type="number" min="0" value={billEdit.tipAmt} style={{ width: 90 }} onChange={e => setBillEdit({ ...billEdit, tipAmt: e.target.value })} /></label>{' '}
+          <label>Split: <select value={billEdit.splitType} onChange={e => setBillEdit({ ...billEdit, splitType: e.target.value })}><option value="none">No split — pay full</option><option value="equal">Equal</option><option value="by-item">By item</option><option value="custom">Custom</option></select></label>{' '}
+          {billEdit.splitType !== 'none' && <label>People: <input type="number" min="1" value={billEdit.people} onChange={e => setBillEdit({ ...billEdit, people: e.target.value })} /></label>}
+          {billEdit.splitType === 'by-item' && <div>
+            {billGen.order.items.map(i => <p key={i.id}>{i.qty}× {i.name} — <select value={billEdit.assign[i.id] || 1} onChange={e => setBillEdit({ ...billEdit, assign: { ...billEdit.assign, [i.id]: parseInt(e.target.value) } })}>{Array.from({ length: parseInt(billEdit.people) || 1 }, (_, n) => n + 1).map(n => <option key={n} value={n}>Person {n}</option>)}</select></p>)}
+          </div>}
+          {billEdit.splitType === 'custom' && <div>
+            {Array.from({ length: parseInt(billEdit.people) || 1 }, (_, i) => <label key={i}>Person {i + 1}: Rs <input type="number" min="0" value={billEdit.custom[i] || ''} style={{ width: 90 }} onChange={e => setBillEdit({ ...billEdit, custom: (() => { const n = [...billEdit.custom]; n[i] = parseInt(e.target.value) || 0; return n; })() })} /></label>)}
+            <p className="muted">Custom amounts must add up to the total ({rs(billGen.subtotal + (parseInt(billEdit.tipAmt) || 0))}).</p>
+          </div>}
+          <div>
+            <button className="btn primary" onClick={saveBillEdit}>Save bill changes</button>{' '}
+            <button className="btn" onClick={regenerateBill}>↻ Regenerate</button>{' '}
+            <button className="btn warn" onClick={voidBill}>Void bill</button>
+          </div>
+          {billEditMsg && <p className="ok">{billEditMsg}</p>}
+        </div>}
+        {billGen && billGen.status === 'paid' && <p className="muted">Paid bills can't be changed — they are final for accounting. If the customer needs a change, add a new order for the extras.</p>}
         {report && <><h3>Daily sales — {report.date}</h3>
           <p>Total sales: <b>{rs(report.total_sales)}</b> · Tips: {rs(report.tips)} · Orders: {report.orders} · Reviews: {report.reviews} (avg {report.avg_stars} ★)</p>
           <p>By method: {Object.entries(report.by_method).map(([m, v]) => `${m}: ${rs(v)}`).join(' · ') || '—'}</p>

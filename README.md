@@ -42,11 +42,25 @@ into Spice House (`admin`→owner, `staff`→waiter, `kitchen`→cook).
 - **Guest Zone**: Wi-Fi SSID + password, rewards points (1 point per Rs 100),
   Tic-Tac-Toe vs another table (lobby: create/join by table) or vs the house bot.
 - **Call Waiter**: one tap; appears instantly on the staff floor map with a badge + timestamp.
-- **Live floor map** (staff): Free / Ordered / Food Ready / Bill Requested / Needs Help.
-  Tap a table for its current order, bill & history.
-- **Billing**: split Equal / By item / Custom, tip (0/5/10/15% or custom amount).
+- **Live floor map** (staff): Available (free for a new order) / Occupied (an open order is running) / Bill Requested / Needs Help.
+  Tap a table for its current order, bill & history. From a table the manager
+  can jump straight to editing its open order.
+- **Billing**: generate the bill first (by the customer or the waiter), then
+  record the payment — a payment without a generated bill is refused. Split:
+  **No split — pay full** (the default, one person pays the whole bill),
+  Equal, By item or Custom. **Tip is an exact amount in Rs** — never a %.
   Payment is **recorded only — no gateway, no card capture**:
-  Cash, Bank Transfer, Card, Google Pay, EasyPaisa, JazzCash.
+  Cash, Bank Transfer, Card, Google Pay, EasyPaisa, JazzCash. After payment
+  the manager closes the order to free the table — only then does the guest
+  page reset for the next customer.
+- **Manager edits (owner + manager only)**: if a customer needs a change,
+  the manager can edit an OPEN order from the Orders tab (or from the floor
+  table) — add a dish, remove a line, change quantity/size, edit name/notes.
+  Changing items sends a Ready/Served order back to Preparing and voids an
+  unpaid generated bill, which must be generated again. An unpaid generated
+  bill can be edited (tip in Rs, split, Regenerate, Void). **Paid bills are
+  final** — they can never be edited or voided; for changes after payment,
+  add a new order for the extras. Every edit is written to the Activity Log.
 - **E-receipt**: view / download / print after payment; emailed only if an email is
   entered AND SMTP is configured — payment never fails if email is unavailable.
 - **Review**: 1–5 stars + optional comment after payment, shown on the staff dashboard.

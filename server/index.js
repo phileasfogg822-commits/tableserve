@@ -275,6 +275,141 @@ r.patch('/order-items/:id/status', auth(['owner', 'manager', 'cook']), (req, res
   res.json({ ok: true });
 });
 
+// ---------- manager order edits (owner + manager only) ----------
+// A customer asks for a change mid-meal: the manager/owner can edit an
+// OPEN order (not Paid/Closed/Cancelled) — add a dish, remove a line,
+// change qty/size, edit name/notes. Totals are always recalculated
+// server-side, never trusted from the client, and every edit is logged
+// (audit trail: who changed what, old → new). Item changes send a
+// Ready/Served order back to Preparing (the kitchen must cook the changed
+// food again), notify the kitchen + waiter, and void any unpaid generated
+// bill, which must then be generated again from the new total. Name/notes
+// changes affect neither cooking nor the bill, so they reopen and void
+// nothing. Paid/Closed orders are never editable here.
+function openOrderOr400(db, id) {
+  const o = db.prepare('SELECT * FROM orders WHERE id=?').get(id);
+  if (!o) return { error: { status: 404, message: 'Order not found' } };
+  if (['Paid', 'Cancelled', 'Closed'].includes(o.status)) return { error: { status: 400, message: `Order is ${o.status} — ${o.status === 'Paid' ? "paid orders can't be changed; add a new order for extras" : "closed/cancelled orders can't be changed"}` } };
+  return { order: o };
+}
+function recalcOrderSubtotal(db, orderId) {
+  const s = db.prepare('SELECT COALESCE(SUM(price*qty),0) s FROM order_items WHERE order_id=?').get(orderId).s;
+  db.prepare("UPDATE orders SET subtotal=?, updated_at=datetime('now') WHERE id=?").run(s, orderId);
+  return s;
+}
+// Void an unpaid generated bill for an order (the bill no longer matches
+// the order, so it must be generated again). Returns how many were voided.
+function voidGeneratedBill(db, orderId) {
+  const bills = db.prepare("SELECT id FROM bills WHERE order_id=? AND status='generated'").all(orderId);
+  for (const b of bills) {
+    db.prepare("DELETE FROM notifications WHERE bill_id=? AND kind='bill_generated'").run(b.id);
+    db.prepare('DELETE FROM bills WHERE id=?').run(b.id);
+  }
+  return bills.length;
+}
+// A Ready/Served order whose items change goes back to Preparing so the
+// kitchen cooks the changed food again. Returns true if it was reopened.
+function reopenOrder(db, order) {
+  if (order.status === 'Ready' || order.status === 'Served') {
+    db.prepare("UPDATE orders SET status='Preparing', updated_at=datetime('now') WHERE id=?").run(order.id);
+    return true;
+  }
+  return false;
+}
+function notifyOrderChanged(db, order, detail) {
+  const t = db.prepare('SELECT * FROM tables WHERE id=?').get(order.table_id);
+  const msg = `✏️ Order ${order.order_no} (${t?.name || order.table_id}) changed: ${detail}`;
+  notify(db, { audience: 'cook', tableId: order.table_id, orderId: order.id, kind: 'order_changed', message: msg });
+  notify(db, { audience: 'waiter', tableId: order.table_id, orderId: order.id, kind: 'order_changed', message: msg });
+}
+// Add a dish to an open order (the customer wants one more thing).
+r.post('/orders/:id/items', auth(['owner', 'manager']), (req, res) => {
+  const db = req.db;
+  const { order, error } = openOrderOr400(db, req.params.id);
+  if (error) return res.status(error.status).json({ error: error.message });
+  const { dishId, qty, size, notes = '' } = req.body || {};
+  const d = db.prepare('SELECT * FROM dishes WHERE id=? AND available=1').get(dishId);
+  if (!d) return res.status(400).json({ error: 'Dish not available' });
+  const sizes = JSON.parse(d.sizes || '[]');
+  const sz = sizes.find(s => s.label === size) || sizes[0] || { label: '', add: 0 };
+  const price = d.price + (sz.add || 0);
+  const q = Math.max(1, Math.min(20, parseInt(qty) || 1));
+  const ex = db.prepare('SELECT * FROM order_items WHERE order_id=? AND dish_id=? AND size=?').get(order.id, d.id, sz.label);
+  if (ex) db.prepare('UPDATE order_items SET qty=qty+? WHERE id=?').run(q, ex.id);
+  else db.prepare('INSERT INTO order_items (order_id,dish_id,name,price,qty,size,station,notes) VALUES (?,?,?,?,?,?,?,?)').run(order.id, d.id, d.name, price, q, sz.label, d.station, notes);
+  const reopened = reopenOrder(db, order);
+  const newSubtotal = recalcOrderSubtotal(db, order.id);
+  const voided = voidGeneratedBill(db, order.id);
+  logActivity(db, req.user, 'order_edit', `${order.order_no} +${q}× ${d.name} (${sz.label}); subtotal ${fmtRs(order.subtotal)} → ${fmtRs(newSubtotal)}${reopened ? '; back to Preparing' : ''}${voided ? '; generated bill voided' : ''}`);
+  notifyOrderChanged(db, order, `added ${q}× ${d.name}${reopened ? ' — back to Preparing' : ''}`);
+  res.status(201).json({ ...orderWithItems(db, db.prepare('SELECT * FROM orders WHERE id=?').get(order.id)), bill_voided: voided > 0, reopened });
+});
+// Change an item line's quantity and/or size (price follows the dish + size).
+r.patch('/order-items/:id', auth(['owner', 'manager']), (req, res) => {
+  const db = req.db;
+  const it = db.prepare('SELECT * FROM order_items WHERE id=?').get(req.params.id);
+  if (!it) return res.status(404).json({ error: 'Item not found' });
+  const { order, error } = openOrderOr400(db, it.order_id);
+  if (error) return res.status(error.status).json({ error: error.message });
+  const { qty, size } = req.body || {};
+  const changes = [];
+  let newPrice = it.price, newSize = it.size, newQty = it.qty;
+  if (size != null && size !== it.size) {
+    const d = db.prepare('SELECT * FROM dishes WHERE id=?').get(it.dish_id);
+    const sizes = JSON.parse(d?.sizes || '[]');
+    const sz = sizes.find(s => s.label === size);
+    if (!sz) return res.status(400).json({ error: `No size "${size}" for ${it.name}` });
+    newPrice = d.price + (sz.add || 0); newSize = sz.label;
+    changes.push(`size ${it.size || '—'} → ${newSize}`);
+  }
+  if (qty != null) {
+    const q = parseInt(qty);
+    if (!(q >= 1 && q <= 20)) return res.status(400).json({ error: 'Quantity must be 1–20' });
+    if (q !== it.qty) { newQty = q; changes.push(`qty ${it.qty} → ${q}`); }
+  }
+  if (!changes.length) return res.json({ ...orderWithItems(db, order), changed: false });
+  db.prepare('UPDATE order_items SET price=?, qty=?, size=? WHERE id=?').run(newPrice, newQty, newSize, it.id);
+  const reopened = reopenOrder(db, order);
+  const newSubtotal = recalcOrderSubtotal(db, order.id);
+  const voided = voidGeneratedBill(db, order.id);
+  logActivity(db, req.user, 'order_edit', `${order.order_no} ${it.name}: ${changes.join(', ')}; subtotal ${fmtRs(order.subtotal)} → ${fmtRs(newSubtotal)}${reopened ? '; back to Preparing' : ''}${voided ? '; generated bill voided' : ''}`);
+  notifyOrderChanged(db, order, `${it.name} ${changes.join(', ')}${reopened ? ' — back to Preparing' : ''}`);
+  res.json({ ...orderWithItems(db, db.prepare('SELECT * FROM orders WHERE id=?').get(order.id)), changed: true, bill_voided: voided > 0, reopened });
+});
+// Remove an item line from an open order (not the last one — cancel the
+// whole order instead of leaving it empty).
+r.delete('/order-items/:id', auth(['owner', 'manager']), (req, res) => {
+  const db = req.db;
+  const it = db.prepare('SELECT * FROM order_items WHERE id=?').get(req.params.id);
+  if (!it) return res.status(404).json({ error: 'Item not found' });
+  const { order, error } = openOrderOr400(db, it.order_id);
+  if (error) return res.status(error.status).json({ error: error.message });
+  const count = db.prepare('SELECT COUNT(*) c FROM order_items WHERE order_id=?').get(it.order_id).c;
+  if (count <= 1) return res.status(400).json({ error: 'Cannot remove the last item — cancel the order instead' });
+  db.prepare('DELETE FROM order_items WHERE id=?').run(it.id);
+  const reopened = reopenOrder(db, order);
+  const newSubtotal = recalcOrderSubtotal(db, order.id);
+  const voided = voidGeneratedBill(db, order.id);
+  logActivity(db, req.user, 'order_edit', `${order.order_no} removed ${it.qty}× ${it.name}; subtotal ${fmtRs(order.subtotal)} → ${fmtRs(newSubtotal)}${reopened ? '; back to Preparing' : ''}${voided ? '; generated bill voided' : ''}`);
+  notifyOrderChanged(db, order, `removed ${it.qty}× ${it.name}${reopened ? ' — back to Preparing' : ''}`);
+  res.json({ ...orderWithItems(db, db.prepare('SELECT * FROM orders WHERE id=?').get(order.id)), bill_voided: voided > 0, reopened });
+});
+// Edit an open order's guest name / kitchen notes (no cooking or billing
+// impact, so this never reopens the order or voids the bill).
+r.patch('/orders/:id', auth(['owner', 'manager']), (req, res) => {
+  const db = req.db;
+  const { order, error } = openOrderOr400(db, req.params.id);
+  if (error) return res.status(error.status).json({ error: error.message });
+  const { guestName, notes } = req.body || {};
+  const changes = [];
+  if (guestName != null && guestName !== order.guest_name) changes.push(`name "${order.guest_name || '—'}" → "${guestName}"`);
+  if (notes != null && notes !== order.notes) changes.push('notes updated');
+  if (!changes.length) return res.json(orderWithItems(db, order));
+  db.prepare("UPDATE orders SET guest_name=?, notes=?, updated_at=datetime('now') WHERE id=?").run(guestName ?? order.guest_name, notes ?? order.notes, order.id);
+  logActivity(db, req.user, 'order_edit', `${order.order_no} details: ${changes.join('; ')}`);
+  res.json(orderWithItems(db, db.prepare('SELECT * FROM orders WHERE id=?').get(order.id)));
+});
+
 // ---------- call waiter / ask for bill ----------
 // Two kinds of call, kept separate: 'help' (Call Waiter) and 'bill'
 // (Ask for Bill). A bill request does NOT generate the bill — it asks the
@@ -339,12 +474,12 @@ function billFor(db, orderId) {
   const b = db.prepare('SELECT * FROM bills WHERE order_id=? ORDER BY id DESC LIMIT 1').get(orderId);
   if (!b) return null;
   const order = orderWithItems(db, db.prepare('SELECT * FROM orders WHERE id=?').get(orderId));
-  return { ...b, split_details: JSON.parse(b.split_details || '[]'), order };
+  return { ...b, split_details: JSON.parse(b.split_details || '[]'), split_meta: JSON.parse(b.split_meta || '{}'), order };
 }
 function receiptText(db, b, reviewLink = '') {
   const lines = [`${getSetting(db, 'restaurant_name')}`, `Receipt ${b.receipt_no} — Order ${b.order.order_no}`, `Table ${b.order.table_code} — ${new Date(b.created_at).toLocaleString('en-PK')}`, ''];
   for (const it of b.order.items) lines.push(`${it.qty} x ${it.name}${it.size ? ' (' + it.size + ')' : ''} — ${fmtRs(it.price * it.qty)}`);
-  lines.push('', `Subtotal: ${fmtRs(b.subtotal)}`, `Tip: ${fmtRs(b.tip)}`, `Total: ${fmtRs(b.total)}`, `Payment: ${b.payment_method}`, `Split: ${b.split_type} (${b.people} ${b.people === 1 ? 'person' : 'people'})`);
+  lines.push('', `Subtotal: ${fmtRs(b.subtotal)}`, `Tip: ${fmtRs(b.tip)}`, `Total: ${fmtRs(b.total)}`, `Payment: ${b.payment_method}`, `Split: ${b.split_type === 'none' ? 'No split — paid in full' : `${b.split_type} (${b.people} ${b.people === 1 ? 'person' : 'people'})`}`);
   if (reviewLink) lines.push('', `How was your meal? Rate us here: ${reviewLink}`);
   return lines.join('\n');
 }
@@ -368,13 +503,17 @@ async function sendReceiptEmail(db, bill, email, reviewLink) {
 // Record payment = the customer HAS paid: needs a generated bill first,
 // then marks that bill 'paid', records the method, issues the receipt_no,
 // marks the order Paid and awards points.
-function computeSplit(db, order, { splitType = 'equal', people = 1, assignments = [], customAmounts = [], tipPct = 0, tipAmount = null }) {
+function computeSplit(db, order, { splitType = 'none', people = 1, assignments = [], customAmounts = [], tipPct = 0, tipAmount = null }) {
   const subtotal = order.subtotal;
+  // Tip is an EXACT amount in Rs (tipAmount is the source of truth).
+  // tipPct is only a legacy fallback — the UI never shows % any more.
   const tip = tipAmount != null ? Math.max(0, parseInt(tipAmount) || 0) : Math.round(subtotal * (parseFloat(tipPct) || 0) / 100);
   const total = subtotal + tip;
-  const nPeople = Math.max(1, parseInt(people) || 1);
+  // 'none' = no split, one person pays the whole bill (the default).
+  const nPeople = splitType === 'none' ? 1 : Math.max(1, parseInt(people) || 1);
   let splitDetails = [];
-  if (splitType === 'equal') { const base = Math.floor(total / nPeople); splitDetails = Array.from({ length: nPeople }, (_, i) => ({ person: i + 1, amount: i === nPeople - 1 ? total - base * (nPeople - 1) : base })); }
+  if (splitType === 'none') { splitDetails = [{ person: 1, amount: total }]; }
+  else if (splitType === 'equal') { const base = Math.floor(total / nPeople); splitDetails = Array.from({ length: nPeople }, (_, i) => ({ person: i + 1, amount: i === nPeople - 1 ? total - base * (nPeople - 1) : base })); }
   else if (splitType === 'by-item') {
     const items = db.prepare('SELECT * FROM order_items WHERE order_id=?').all(order.id);
     const per = Array.from({ length: nPeople }, () => 0);
@@ -400,7 +539,7 @@ function billPaidNotifications(db, bill) {
 r.post('/bills/generate', optionalAuth, (req, res) => {
   const db = req.db;
   if (req.user?.role === 'cook') return res.status(403).json({ error: 'Role not allowed' });
-  const { orderId, splitType = 'equal', people, assignments = [], customAmounts = [], tipPct = 0, tipAmount = null } = req.body || {};
+  const { orderId, splitType = 'none', people, assignments = [], customAmounts = [], tipPct = 0, tipAmount = null } = req.body || {};
   const order = db.prepare('SELECT * FROM orders WHERE id=?').get(orderId);
   if (!order) return res.status(404).json({ error: 'Order not found' });
   // Equal split divides by the number of SEATS at the table unless the
@@ -413,18 +552,22 @@ r.post('/bills/generate', optionalAuth, (req, res) => {
     const ids = waiterTableIds(db, req.user);
     if (ids && !ids.includes(order.table_id)) return res.status(403).json({ error: 'That table is not yours' });
   }
-  // Owner/manager generate with no tip, equal split, 1 person — they never
-  // set split/tip/method.
+  // Owner/manager generate with no tip and no split — one person pays the
+  // whole bill. They never set split/tip/method at generation; the tip and
+  // split can be changed afterwards with the bill-edit tools.
   const opts = (req.user?.role === 'owner' || req.user?.role === 'manager')
-    ? { splitType: 'equal', people: 1, tipPct: 0 }
+    ? { splitType: 'none', people: 1, tipAmount: 0 }
     : { splitType, people: peopleCount, assignments, customAmounts, tipPct, tipAmount };
   const existing = db.prepare("SELECT * FROM bills WHERE order_id=? AND status='generated' ORDER BY id DESC LIMIT 1").get(orderId);
   if (existing) return res.json({ ...billFor(db, orderId), generated: true, already_existed: true });
   let split;
   try { split = computeSplit(db, order, opts); }
   catch (e) { return res.status(e.status || 400).json({ error: e.message || 'Bad bill' }); }
-  db.prepare('INSERT INTO bills (order_id,receipt_no,split_type,people,split_details,subtotal,tip,total,payment_method,status) VALUES (?,?,?,?,?,?,?,?,?,?)')
-    .run(orderId, null, opts.splitType, split.nPeople, JSON.stringify(split.splitDetails), split.subtotal, split.tip, split.total, null, 'generated');
+  // The split choices (by-item assignments, custom amounts) are stored with
+  // the bill, so a manager can Regenerate it later from the current order
+  // with the same choices.
+  db.prepare('INSERT INTO bills (order_id,receipt_no,split_type,people,split_details,split_meta,subtotal,tip,total,payment_method,status) VALUES (?,?,?,?,?,?,?,?,?,?,?)')
+    .run(orderId, null, opts.splitType, split.nPeople, JSON.stringify(split.splitDetails), JSON.stringify({ assignments: opts.assignments || [], customAmounts: opts.customAmounts || [] }), split.subtotal, split.tip, split.total, null, 'generated');
   const bill = billFor(db, orderId);
   logActivity(db, req.user, 'bill_generated', `${order.order_no} ${fmtRs(split.total)} (${opts.splitType})`);
   const table = db.prepare('SELECT * FROM tables WHERE id=?').get(order.table_id);
@@ -484,6 +627,61 @@ r.post('/bills', optionalAuth, async (req, res) => {
   const reviewLink = `${baseUrl(req)}/r/${req.slug}/t/${bill.order.table_code}#review`;
   const em = email ? await sendReceiptEmail(db, bill, email, reviewLink) : { sent: false, error: null };
   res.status(201).json({ ...bill, points_earned: pts, email_sent: em.sent, email_error: em.error, review_link: reviewLink });
+});
+// ---------- manager bill edits (owner + manager only) ----------
+// An UNPAID generated bill can be edited: tip, split, regenerate, void.
+// A PAID bill is final for accounting — it can never be edited. If the
+// customer needs a change after payment, the manager adds a NEW order
+// for the extras (or cancels + re-bills before payment).
+r.patch('/bills/:id', auth(['owner', 'manager']), (req, res) => {
+  const db = req.db;
+  const b = db.prepare('SELECT * FROM bills WHERE id=?').get(req.params.id);
+  if (!b) return res.status(404).json({ error: 'Bill not found' });
+  if (b.status !== 'generated') return res.status(400).json({ error: 'Only an unpaid (generated) bill can be edited — paid bills are final for accounting' });
+  const order = db.prepare('SELECT * FROM orders WHERE id=?').get(b.order_id);
+  if (!order || ['Paid', 'Cancelled', 'Closed'].includes(order.status)) return res.status(400).json({ error: 'The order for this bill is no longer open' });
+  const body = req.body || {};
+  const stored = JSON.parse(b.split_meta || '{}');
+  // Regenerate = recompute from the CURRENT order with the bill's stored
+  // split/tip choices (used after the order's items were edited).
+  const regenerate = body.regenerate === true;
+  const splitType = regenerate ? b.split_type : (body.splitType || b.split_type);
+  const people = regenerate ? b.people : (body.people != null ? Math.max(1, parseInt(body.people) || 1) : b.people);
+  const assignments = regenerate ? (stored.assignments || []) : (body.assignments || stored.assignments || []);
+  const customAmounts = regenerate ? (stored.customAmounts || []) : (body.customAmounts || stored.customAmounts || []);
+  const tipOpt = regenerate
+    ? { tipAmount: b.tip }
+    : (body.tipAmount != null ? { tipAmount: body.tipAmount } : body.tipPct != null ? { tipPct: body.tipPct } : { tipAmount: b.tip });
+  const subtotal = recalcOrderSubtotal(db, order.id);
+  let split;
+  try { split = computeSplit(db, { ...order, subtotal }, { splitType, people, assignments, customAmounts, ...tipOpt }); }
+  catch (e) { return res.status(e.status || 400).json({ error: e.message || 'Bad bill' }); }
+  db.prepare('UPDATE bills SET split_type=?, people=?, split_details=?, split_meta=?, subtotal=?, tip=?, total=? WHERE id=?')
+    .run(splitType, split.nPeople, JSON.stringify(split.splitDetails), JSON.stringify({ assignments, customAmounts }), split.subtotal, split.tip, split.total, b.id);
+  logActivity(db, req.user, 'bill_edit', `bill ${b.id} order ${order.order_no}: ${b.split_type}/${fmtRs(b.total)} → ${splitType}/${fmtRs(split.total)} (tip ${fmtRs(split.tip)})${regenerate ? ' [regenerated]' : ''}`);
+  const table = db.prepare('SELECT * FROM tables WHERE id=?').get(order.table_id);
+  // The customer sees the updated bill on their page within seconds (the
+  // guest page re-fetches the bill every 3s), and gets told it changed.
+  notify(db, { audience: 'customer', tableId: order.table_id, orderId: order.id, billId: b.id, kind: 'bill_updated', message: `🧾 Your bill was updated — new total ${fmtRs(split.total)}. Please check it before paying.` });
+  notify(db, { audience: 'waiter', tableId: order.table_id, orderId: order.id, billId: b.id, kind: 'bill_updated', message: `🧾 Bill for ${table?.name || order.table_id} (${order.order_no}) updated — new total ${fmtRs(split.total)}.` });
+  res.json(billFor(db, order.id));
+});
+// Void an unpaid generated bill — it is deleted, so a fresh one can be
+// generated from the current order. Paid bills can never be voided.
+r.post('/bills/:id/void', auth(['owner', 'manager']), (req, res) => {
+  const db = req.db;
+  const b = db.prepare('SELECT * FROM bills WHERE id=?').get(req.params.id);
+  if (!b) return res.status(404).json({ error: 'Bill not found' });
+  if (b.status !== 'generated') return res.status(400).json({ error: 'Only an unpaid (generated) bill can be voided — paid bills are final' });
+  const order = db.prepare('SELECT * FROM orders WHERE id=?').get(b.order_id);
+  db.prepare("DELETE FROM notifications WHERE bill_id=? AND kind='bill_generated'").run(b.id);
+  db.prepare('DELETE FROM bills WHERE id=?').run(b.id);
+  logActivity(db, req.user, 'bill_void', `bill ${b.id} order ${order?.order_no || b.order_id} (${fmtRs(b.total)}) voided — generate a fresh bill`);
+  if (order) {
+    notify(db, { audience: 'customer', tableId: order.table_id, orderId: order.id, kind: 'bill_voided', message: `🧾 Your bill was changed — please generate it again before paying.` });
+    notify(db, { audience: 'waiter', tableId: order.table_id, orderId: order.id, kind: 'bill_voided', message: `🧾 Bill for order ${order.order_no} was voided — generate a fresh one.` });
+  }
+  res.json({ ok: true });
 });
 // Latest bill for an order — staff (so the Bills tab can show a generated
 // bill and enable Record payment only after it exists) and guest (no auth,

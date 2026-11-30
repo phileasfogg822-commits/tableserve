@@ -160,6 +160,7 @@ export default function Staff({ user, slug, onLogout }) {
       </div>}
 
       {tab === 'tables' && <div className="card"><h3>Tables & QR codes — printable sheet</h3>
+        <p className="muted">Customers only — each QR is a plain web link, so any phone camera / scan app opens that table's menu and order page. No login, no staff access from a QR scan.</p>
         <button className="btn" onClick={() => window.print()}>🖨️ Print QR sheet</button>
         {(user.role === 'owner' || user.role === 'manager') && <div className="form-row"><input placeholder="Code e.g. T09" value={newTable.code} onChange={e => setNewTable({ ...newTable, code: e.target.value })} /><input placeholder="Name" value={newTable.name} onChange={e => setNewTable({ ...newTable, name: e.target.value })} /><input type="number" placeholder="Seats" value={newTable.seats} onChange={e => setNewTable({ ...newTable, seats: parseInt(e.target.value) || 4 })} /><button className="btn primary" onClick={addTable}>Add table</button></div>}
         <div className="qr-grid">{tables.map(t => <div key={t.id} className="qr-card">

@@ -36,7 +36,18 @@ export default function Guest({ code, slug }) {
   const [gameMsg, setGameMsg] = useState('');
   const [selectedDish, setSelectedDish] = useState(null); // dish open in the 3D detail view
   const [reviewConsent, setReviewConsent] = useState(false); // GDPR: affirmative consent for reviews
+  const [now, setNow] = useState(Date.now()); // live clock — drives the waiting-time display
   const cartCount = cart.reduce((a, i) => a + i.qty, 0);
+  // Waiting time for an order: minutes elapsed since it was placed, and an
+  // estimated wait (kitchen average is 15 min). Paid / Served orders stop counting.
+  function waitInfo(o) {
+    if (!o?.created_at) return null;
+    const placed = new Date(o.created_at).getTime();
+    const elapsedMin = Math.max(0, Math.floor((now - placed) / 60000));
+    const done = o.status === 'Paid' || o.status === 'Served';
+    const etaMin = done ? 0 : Math.max(0, 15 - elapsedMin);
+    return { placed, elapsedMin, etaMin, done };
+  }
 
   useEffect(() => {
     api(`${base}/table/${code}`).then(setTable).catch(e => setErr(e.message));
@@ -44,12 +55,24 @@ export default function Guest({ code, slug }) {
     api(`${base}/table/${code}/orders`).then(setMyOrders).catch(() => {});
   }, [code]);
 
-  // Poll my latest order status every 3s
+  // Live clock, ticking every 15s so the waiting time stays current
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 15000);
+    return () => clearInterval(t);
+  }, []);
+
+  // Poll my latest order status every 3s, and refresh this table's orders
+  // every 5s — so a re-scan (or a second phone at the same table) always
+  // shows the current order, its time and its waiting time.
   useEffect(() => {
     if (!order) return;
     const t = setInterval(() => api(`${base}/orders/${order.id}`).then(setOrder).catch(() => {}), 3000);
     return () => clearInterval(t);
   }, [order?.id]);
+  useEffect(() => {
+    const t = setInterval(() => api(`${base}/table/${code}/orders`).then(setMyOrders).catch(() => {}), 5000);
+    return () => clearInterval(t);
+  }, [code]);
 
   const dishes = useMemo(() => menu.dishes.filter(d =>
     (cat === 'All' || d.category === cat) &&
@@ -121,6 +144,13 @@ export default function Guest({ code, slug }) {
         <button className="btn warn" onClick={callWaiter}>🔔 Call Waiter</button>
       </div>
       {callMsg && <p className="ok">{callMsg}</p>}
+      <div className="card table-card">
+        <h3>🪑 {table.name} <span className="muted">· Table {code}</span></h3>
+        <p className="muted">🕐 Now: {new Date(now).toLocaleTimeString()} · {menu.restaurant || 'TableServe'} · Customers only — scan with any phone camera app, no app or login needed.</p>
+        {order && (() => { const w = waitInfo(order); return <p><b>Order {order.order_no}</b> — <span className={`pill ${order.status}`}>{order.status}</span> · placed {new Date(order.created_at).toLocaleTimeString()} · {w.done ? `waited ${w.elapsedMin} min` : `waiting ${w.elapsedMin} min · about ${w.etaMin} min left`} · {rs(order.subtotal)}<br />{order.items.map(i => `${i.qty}× ${i.name}`).join(', ')}</p>; })()}
+        {!order && myOrders.length > 0 && (() => { const o = myOrders[0]; const w = waitInfo(o); return <p><b>Order {o.order_no}</b> — <span className={`pill ${o.status}`}>{o.status}</span> · placed {new Date(o.created_at).toLocaleTimeString()} · {w.done ? `waited ${w.elapsedMin} min` : `waiting ${w.elapsedMin} min · about ${w.etaMin} min left`} · {rs(o.subtotal)}<br />{o.items.map(i => `${i.qty}× ${i.name}`).join(', ')}</p>; })()}
+        {!order && !myOrders.length && <p className="muted">No order at this table yet — pick a dish below to start one.</p>}
+      </div>
       {order && <div className="order-status"><b>Order {order.order_no}</b> — <span className={`pill ${order.status}`}>{order.status}</span> · {rs(order.subtotal)} · {order.items.map(i => `${i.qty}× ${i.name}`).join(', ')}</div>}
 
       <section className="hero">
@@ -174,12 +204,12 @@ export default function Guest({ code, slug }) {
           <button className="btn primary big" onClick={placeOrder}>Place order — {rs(cartTotal)}</button>
           <p className="muted">Order goes straight to the kitchen. Staff confirm it with one tap.</p>
         </div>}
-        {myOrders.length > 0 && <div className="card"><h3>Your orders at this table</h3>{myOrders.map(o => <p key={o.id}>{o.order_no} · <span className={`pill ${o.status}`}>{o.status}</span> · {rs(o.subtotal)} · {new Date(o.created_at).toLocaleTimeString()}</p>)}</div>}
+        {myOrders.length > 0 && <div className="card"><h3>Your orders at this table</h3>{myOrders.map(o => { const w = waitInfo(o); return <p key={o.id}>{o.order_no} · <span className={`pill ${o.status}`}>{o.status}</span> · placed {new Date(o.created_at).toLocaleTimeString()} · {w.done ? `waited ${w.elapsedMin} min` : `waiting ${w.elapsedMin} min · about ${w.etaMin} min left`} · {rs(o.subtotal)} · {o.items.map(i => `${i.qty}× ${i.name}`).join(', ')}</p>; })}</div>}
       </>}
 
       {tab === 'orders' && <div className="card">
         <h2>📋 Your orders</h2>
-        {myOrders.length ? myOrders.map(o => <p key={o.id}>{o.order_no} · <span className={`pill ${o.status}`}>{o.status}</span> · {rs(o.subtotal)} · {new Date(o.created_at).toLocaleTimeString()} · {o.items.map(i => `${i.qty}× ${i.name}`).join(', ')}</p>) : <p className="muted">No orders at this table yet — pick a dish from the Menu tab.</p>}
+        {myOrders.length ? myOrders.map(o => { const w = waitInfo(o); return <p key={o.id}>{o.order_no} · <span className={`pill ${o.status}`}>{o.status}</span> · placed {new Date(o.created_at).toLocaleTimeString()} · {w.done ? `waited ${w.elapsedMin} min` : `waiting ${w.elapsedMin} min · about ${w.etaMin} min left`} · {rs(o.subtotal)} · {o.items.map(i => `${i.qty}× ${i.name}`).join(', ')}</p>; }) : <p className="muted">No orders at this table yet — pick a dish from the Menu tab.</p>}
         <button className="btn primary" onClick={() => setTab('menu')}>Back to menu</button>
       </div>}
 

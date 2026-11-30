@@ -92,6 +92,15 @@ label{display:block;margin:8px 0}
 .ttt{display:grid;grid-template-columns:repeat(3,70px);gap:6px;margin:12px 0}.ttt button{height:70px;font-size:32px;background:#fff;border:2px solid var(--orange);border-radius:12px;cursor:pointer;color:var(--ink)}
 .stars button{font-size:32px;background:none;border:none;cursor:pointer;color:var(--orange)}.stars .star.on{color:#f59e0b}
 .receipt{background:#fff;border:1px dashed #9ca3af;padding:16px;margin:12px 0;border-radius:12px}
+/* Professional detailed bill — restaurant name, item lines, split, big TOTAL */
+.detailed-bill{border:2px solid var(--orange);border-style:solid}
+.bill-head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px}
+.bill-head h3{margin:0}
+.bill-lines{width:100%;border-collapse:collapse;margin:12px 0}
+.bill-lines th,.bill-lines td{padding:6px 4px;border-bottom:1px solid #f3f4f6;text-align:left;font-size:14px}
+.bill-lines th{font-size:12px;letter-spacing:.08em;color:var(--muted)}
+.bill-lines td:nth-child(n+2){text-align:right;white-space:nowrap}
+.bill-total{font-size:22px;font-weight:800;color:var(--ink);border-top:2px solid var(--ink);padding-top:8px}
 .qr-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
 @media(max-width:640px){.qr-grid{grid-template-columns:1fr}}
 .qr-card{background:#fff;border:1px solid var(--line);border-radius:var(--radius);padding:12px;text-align:center;box-shadow:var(--shadow)}.qr-card img{width:100%;max-width:220px}

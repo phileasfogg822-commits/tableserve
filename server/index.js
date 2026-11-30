@@ -206,10 +206,12 @@ r.get('/orders/:id', (req, res) => {
 r.get('/table/:code/orders', (req, res) => {
   const t = tableByCode(req.db, req.params.code);
   if (!t) return res.status(404).json({ error: 'Table not found' });
-  // Guests only ever see OPEN orders. A paid/closed/cancelled order belongs
-  // to a previous customer — the next customer scanning the QR must see a
-  // fresh table, never the last guest's order. (Staff history is separate.)
-  res.json(req.db.prepare("SELECT * FROM orders WHERE table_id=? AND status NOT IN ('Paid','Cancelled','Closed') ORDER BY created_at DESC LIMIT 10").all(t.id).map(o => orderWithItems(req.db, o)));
+  // Guests see OPEN orders AND a Paid-but-not-yet-closed order: after
+  // paying, the SAME customer (still sitting there) must still see their
+  // detailed bill. Only Closed/Cancelled orders belong to a previous
+  // customer — once the manager closes the table, a fresh scan sees
+  // nothing. (Staff history is separate.)
+  res.json(req.db.prepare("SELECT * FROM orders WHERE table_id=? AND status NOT IN ('Cancelled','Closed') ORDER BY created_at DESC LIMIT 10").all(t.id).map(o => orderWithItems(req.db, o)));
 });
 
 // ---------- KDS ----------

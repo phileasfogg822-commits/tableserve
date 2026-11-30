@@ -41,7 +41,8 @@ CREATE TABLE IF NOT EXISTS dishes (id INTEGER PRIMARY KEY AUTOINCREMENT, name TE
 CREATE TABLE IF NOT EXISTS orders (id INTEGER PRIMARY KEY AUTOINCREMENT, order_no TEXT UNIQUE NOT NULL, table_id INTEGER NOT NULL REFERENCES tables(id), guest_name TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'New', notes TEXT DEFAULT '', subtotal INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')));
 CREATE TABLE IF NOT EXISTS order_items (id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL REFERENCES orders(id), dish_id INTEGER, name TEXT NOT NULL, price INTEGER NOT NULL, qty INTEGER NOT NULL DEFAULT 1, size TEXT DEFAULT '', station TEXT DEFAULT 'Fry', status TEXT NOT NULL DEFAULT 'New', notes TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS calls (id INTEGER PRIMARY KEY AUTOINCREMENT, table_id INTEGER NOT NULL REFERENCES tables(id), status TEXT NOT NULL DEFAULT 'open', created_at TEXT NOT NULL DEFAULT (datetime('now')), resolved_at TEXT);
-CREATE TABLE IF NOT EXISTS bills (id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL REFERENCES orders(id), receipt_no TEXT UNIQUE NOT NULL, split_type TEXT NOT NULL DEFAULT 'equal', people INTEGER NOT NULL DEFAULT 1, split_details TEXT DEFAULT '[]', subtotal INTEGER NOT NULL, tip INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL, payment_method TEXT NOT NULL, email TEXT DEFAULT '', created_at TEXT NOT NULL DEFAULT (datetime('now')));
+CREATE TABLE IF NOT EXISTS bills (id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL REFERENCES orders(id), receipt_no TEXT UNIQUE, split_type TEXT NOT NULL DEFAULT 'equal', people INTEGER NOT NULL DEFAULT 1, split_details TEXT DEFAULT '[]', subtotal INTEGER NOT NULL, tip INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL, payment_method TEXT, email TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'generated', created_at TEXT NOT NULL DEFAULT (datetime('now')));
+CREATE TABLE IF NOT EXISTS notifications (id INTEGER PRIMARY KEY AUTOINCREMENT, audience TEXT NOT NULL, table_id INTEGER, order_id INTEGER, bill_id INTEGER, kind TEXT NOT NULL, message TEXT NOT NULL, is_read INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now')));
 CREATE TABLE IF NOT EXISTS reviews (id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER, table_id INTEGER, stars INTEGER NOT NULL, comment TEXT DEFAULT '', created_at TEXT NOT NULL DEFAULT (datetime('now')));
 CREATE TABLE IF NOT EXISTS points (id INTEGER PRIMARY KEY AUTOINCREMENT, table_id INTEGER NOT NULL, order_id INTEGER, points INTEGER NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')));
 CREATE TABLE IF NOT EXISTS games (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT UNIQUE NOT NULL, table_a_id INTEGER NOT NULL, table_b_id INTEGER, board TEXT NOT NULL DEFAULT '["","","","","","","","",""]', turn TEXT NOT NULL DEFAULT 'X', status TEXT NOT NULL DEFAULT 'waiting', winner TEXT DEFAULT '', created_at TEXT NOT NULL DEFAULT (datetime('now')));
@@ -121,6 +122,25 @@ function seedTenant(db, slug, name, users, tables, dishes) {
 }
 
 const tenantCache = new Map();
+// Migrate an existing per-restaurant DB to the bills status model:
+// generated bills have no receipt_no / payment_method yet, so those columns
+// must be nullable, and bills need a status ('generated' | 'paid').
+// Old bills were all paid, so they migrate as status='paid'. Safe to run
+// repeatedly: it only rebuilds when the status column is missing or
+// receipt_no is still NOT NULL.
+export function migrateBills(db) {
+  const cols = db.prepare('PRAGMA table_info(bills)').all();
+  if (!cols.length) return; // fresh DB: SCHEMA already created the new shape
+  const hasStatus = cols.some(c => c.name === 'status');
+  const receiptNotNull = cols.find(c => c.name === 'receipt_no')?.notnull === 1;
+  if (hasStatus && !receiptNotNull) return;
+  db.exec(`
+    CREATE TABLE bills_new (id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL REFERENCES orders(id), receipt_no TEXT UNIQUE, split_type TEXT NOT NULL DEFAULT 'equal', people INTEGER NOT NULL DEFAULT 1, split_details TEXT DEFAULT '[]', subtotal INTEGER NOT NULL, tip INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL, payment_method TEXT, email TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'generated', created_at TEXT NOT NULL DEFAULT (datetime('now')));
+    INSERT INTO bills_new (id,order_id,receipt_no,split_type,people,split_details,subtotal,tip,total,payment_method,email,status,created_at) SELECT id,order_id,receipt_no,split_type,people,split_details,subtotal,tip,total,payment_method,email,'paid',created_at FROM bills;
+    DROP TABLE bills;
+    ALTER TABLE bills_new RENAME TO bills;
+  `);
+}
 export function openTenant(slug) {
   const s = String(slug || '').toLowerCase();
   if (!/^[a-z0-9][a-z0-9-]*$/.test(s)) throw new Error('Bad restaurant slug');
@@ -139,6 +159,7 @@ export function openTenant(slug) {
     else seedTenant(db, s, reg.name, SPICE_HOUSE_USERS, spiceTables(), DISHES);
   } else {
     db.exec(SCHEMA); // no-op if present; adds activity_log etc. on older files
+    migrateBills(db);
     const cols = db.prepare('PRAGMA table_info(tables)').all().map(c => c.name);
     if (!cols.includes('assigned_waiter')) db.exec("ALTER TABLE tables ADD COLUMN assigned_waiter TEXT DEFAULT ''");
     // Normalise any v1 role names stored in an imported DB.
@@ -218,7 +239,7 @@ export function orderWithItems(db, order) {
 export function floorStatus(db, table) {
   const openCall = db.prepare("SELECT * FROM calls WHERE table_id=? AND status='open' ORDER BY created_at DESC LIMIT 1").get(table.id);
   const ackCall = db.prepare("SELECT * FROM calls WHERE table_id=? AND status='acknowledged' ORDER BY created_at DESC LIMIT 1").get(table.id);
-  const order = db.prepare("SELECT * FROM orders WHERE table_id=? AND status NOT IN ('Paid','Cancelled') ORDER BY created_at DESC LIMIT 1").get(table.id);
+  const order = db.prepare("SELECT * FROM orders WHERE table_id=? AND status NOT IN ('Paid','Cancelled','Closed') ORDER BY created_at DESC LIMIT 1").get(table.id);
   let status = 'Free';
   if (openCall || ackCall) status = 'Needs Help';
   else if (order) status = order.status === 'Ready' ? 'Food Ready' : order.status === 'Served' ? 'Bill Requested' : 'Ordered';
@@ -236,5 +257,14 @@ export function logActivity(db, user, action, details = '') {
     db.prepare('INSERT INTO activity_log (username,role,action,details) VALUES (?,?,?,?)')
       .run(user?.username || 'guest', user?.role || 'guest', action, String(details || '').slice(0, 500));
   } catch { /* activity log must never break the action itself */ }
+}
+// In-app live notification (no SMS/email/push — staff and guest screens poll
+// every few seconds and show these). Audience: 'waiter' | 'manager' |
+// 'customer'. Managers' alerts are also visible to owners.
+export function notify(db, { audience, tableId = null, orderId = null, billId = null, kind, message }) {
+  try {
+    db.prepare('INSERT INTO notifications (audience,table_id,order_id,bill_id,kind,message) VALUES (?,?,?,?,?,?)')
+      .run(audience, tableId, orderId, billId, kind, String(message || '').slice(0, 500));
+  } catch { /* notifications must never break the action itself */ }
 }
 export const fmtRs = (n) => `Rs ${Number(n || 0).toLocaleString('en-PK')}`;

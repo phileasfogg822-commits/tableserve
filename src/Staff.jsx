@@ -30,6 +30,9 @@ export default function Staff({ user, slug, onLogout }) {
   const [newDish, setNewDish] = useState({ name: '', price: '', category: 'Main', spice: 'Mild', veg: true, station: 'Fry', emoji: '🍽️', description: '' });
   const [newTable, setNewTable] = useState({ code: '', name: '', seats: 4 });
   const [billForm, setBillForm] = useState({ orderId: '', splitType: 'equal', people: 2, tipPct: 10, method: 'Cash' });
+  const [billPreview, setBillPreview] = useState(null); // Generate bill: on-screen preview only, nothing saved
+  const isOwnerManager = user.role === 'owner' || user.role === 'manager';
+  const canRecord = !isOwnerManager; // only cashier / waiter (staff) record payments; guests pay from their own page
   const [users, setUsers] = useState([]);
   const [activity, setActivity] = useState([]);
   const [settings, setSettings] = useState(null);
@@ -75,8 +78,25 @@ export default function Staff({ user, slug, onLogout }) {
     try {
       const b = await api(`${base}/bills`, { method: 'POST', body: JSON.stringify({ orderId: parseInt(billForm.orderId), splitType: billForm.splitType, people: parseInt(billForm.people), tipPct: parseInt(billForm.tipPct), paymentMethod: billForm.method }) });
       setMsg(`Paid ${rs(b.total)} by ${b.method || billForm.method} — receipt ${b.receipt_no}. ${b.points_earned} points earned.`);
+      setBillPreview(null);
       load();
     } catch (e) { setMsg(e.message); }
+  }
+  // Generate bill = SHOW the bill (items, subtotal, tip, total, split) and
+  // print it. No money is taken, no bill record is created, the order stays
+  // open. Owner/manager: tip 0, equal split, 1 person. Cashier/waiter: uses
+  // the split/tip form above (equal-split preview).
+  function generateBill() {
+    const o = orders.find(x => String(x.id) === String(billForm.orderId));
+    if (!o) { setMsg('Choose an open order first'); return; }
+    const tipPct = isOwnerManager ? 0 : (parseInt(billForm.tipPct) || 0);
+    const people = isOwnerManager ? 1 : Math.max(1, parseInt(billForm.people) || 1);
+    const tip = Math.round(o.subtotal * tipPct / 100);
+    const total = o.subtotal + tip;
+    const baseAmt = Math.floor(total / people);
+    const split = Array.from({ length: people }, (_, i) => ({ person: i + 1, amount: i === people - 1 ? total - baseAmt * (people - 1) : baseAmt }));
+    setBillPreview({ order: o, splitType: isOwnerManager ? 'equal' : billForm.splitType, people, tipPct, tip, total, split });
+    setMsg('');
   }
 
   async function addUser() {
@@ -170,13 +190,31 @@ export default function Staff({ user, slug, onLogout }) {
         </div>)}</div>
       </div>}
 
-      {tab === 'bills' && <div className="card"><h3>Billing — split, tip, record payment (no gateway, no card capture)</h3>
-        <label>Order: <select value={billForm.orderId} onChange={e => setBillForm({ ...billForm, orderId: e.target.value })}><option value="">— choose open order —</option>{orders.filter(o => o.status !== 'Paid' && o.status !== 'Cancelled').map(o => <option key={o.id} value={o.id}>{o.order_no} · {o.table_code} · {rs(o.subtotal)}</option>)}</select></label>
-        <label>Split: <select value={billForm.splitType} onChange={e => setBillForm({ ...billForm, splitType: e.target.value })}><option value="equal">Equal</option><option value="by-item">By item</option><option value="custom">Custom</option></select></label>
-        <label>People: <input type="number" min="1" value={billForm.people} onChange={e => setBillForm({ ...billForm, people: e.target.value })} /></label>
-        <label>Tip %: <select value={billForm.tipPct} onChange={e => setBillForm({ ...billForm, tipPct: e.target.value })}><option value="0">0%</option><option value="5">5%</option><option value="10">10%</option><option value="15">15%</option></select></label>
-        <label>Method: <select value={billForm.method} onChange={e => setBillForm({ ...billForm, method: e.target.value })}>{METHODS.map(m => <option key={m}>{m}</option>)}</select></label>
-        <button className="btn primary" onClick={payBill}>Record payment</button>
+      {tab === 'bills' && <div className="card"><h3>Billing — generate a bill to show or print, or record a payment (no gateway, no card capture)</h3>
+        <label>Order: <select value={billForm.orderId} onChange={e => { setBillForm({ ...billForm, orderId: e.target.value }); setBillPreview(null); }}><option value="">— choose open order —</option>{orders.filter(o => o.status !== 'Paid' && o.status !== 'Cancelled').map(o => <option key={o.id} value={o.id}>{o.order_no} · {o.table_code} · {rs(o.subtotal)}</option>)}</select></label>
+        {isOwnerManager && <p className="muted">Owner / manager view: you can generate a bill to show or print. Recording a payment is the cashier's job — split, tip and payment method are set by the cashier (or the guest) when they pay.</p>}
+        {canRecord && <>
+          <label>Split: <select value={billForm.splitType} onChange={e => setBillForm({ ...billForm, splitType: e.target.value })}><option value="equal">Equal</option><option value="by-item">By item</option><option value="custom">Custom</option></select></label>
+          <label>People: <input type="number" min="1" value={billForm.people} onChange={e => setBillForm({ ...billForm, people: e.target.value })} /></label>
+          <label>Tip %: <select value={billForm.tipPct} onChange={e => setBillForm({ ...billForm, tipPct: e.target.value })}><option value="0">0%</option><option value="5">5%</option><option value="10">10%</option><option value="15">15%</option></select></label>
+          <label>Method: <select value={billForm.method} onChange={e => setBillForm({ ...billForm, method: e.target.value })}>{METHODS.map(m => <option key={m}>{m}</option>)}</select></label>
+        </>}
+        <div>
+          <button className="btn" onClick={generateBill}>🧾 Generate bill</button>
+          <p className="muted">Generate bill — shows the bill on screen so you can print it. No money is taken, no bill is saved, the order stays open.</p>
+          {canRecord && <>
+            <button className="btn primary" onClick={payBill}>Record payment</button>
+            <p className="muted">Record payment — the customer HAS paid. This saves the bill, marks the order Paid and issues a receipt number.</p>
+          </>}
+        </div>
+        {billPreview && <div className="card receipt" id="bill-preview">
+          <h3>Bill — {billPreview.order.order_no} · Table {billPreview.order.table_code}</h3>
+          <p className="muted">Preview only — not paid, not saved. {billPreview.splitType === 'equal' ? `Equal split, ${billPreview.people} ${billPreview.people === 1 ? 'person' : 'people'}.` : ''}</p>
+          {billPreview.order.items.map(i => <p key={i.id}>{i.qty}× {i.name}{i.size ? ` (${i.size})` : ''} — {rs(i.price * i.qty)}</p>)}
+          <p>Subtotal: {rs(billPreview.order.subtotal)}<br />Tip ({billPreview.tipPct}%): {rs(billPreview.tip)}<br /><b>Total: {rs(billPreview.total)}</b></p>
+          {billPreview.split.map(s => <p key={s.person}>Person {s.person}: {rs(s.amount)}</p>)}
+          <button className="btn" onClick={() => window.print()}>🖨️ Print bill</button>
+        </div>}
         {report && <><h3>Daily sales — {report.date}</h3>
           <p>Total sales: <b>{rs(report.total_sales)}</b> · Tips: {rs(report.tips)} · Orders: {report.orders} · Reviews: {report.reviews} (avg {report.avg_stars} ★)</p>
           <p>By method: {Object.entries(report.by_method).map(([m, v]) => `${m}: ${rs(v)}`).join(' · ') || '—'}</p>

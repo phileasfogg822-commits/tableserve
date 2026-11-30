@@ -95,8 +95,8 @@ export default function Guest({ code, slug }) {
   async function placeOrder() {
     try {
       const o = await api(`${base}/orders`, { method: 'POST', body: JSON.stringify({ tableCode: code, items: cart.map(i => ({ dishId: i.dishId, qty: i.qty, size: i.size })), guestName, notes }) });
-      setOrder(o); setMyOrders(m => [o, ...m]); setCart([]); setTab('menu');
-      alert(`Order ${o.order_no} sent to the kitchen!`);
+      setOrder(o); setMyOrders(m => [o, ...m.filter(x => x.id !== o.id)]); setCart([]); setTab('menu');
+      alert(o.merged ? `Added to your existing order ${o.order_no} — the kitchen has the new items!` : `Order ${o.order_no} sent to the kitchen!`);
     } catch (e) { alert(e.message); }
   }
   async function callWaiter() {

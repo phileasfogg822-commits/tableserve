@@ -154,13 +154,32 @@ r.post('/orders', (req, res) => {
     subtotal += price * qty;
     lines.push({ dish_id: d.id, name: d.name, price, qty, size: size.label, station: d.station, notes: it.notes || '' });
   }
+  // ONE OPEN ORDER PER TABLE: if this table already has an open order
+  // (anything except Paid / Cancelled), add the new items to THAT order
+  // instead of creating a second one — same order_no, combined items.
+  const existing = db.prepare("SELECT * FROM orders WHERE table_id=? AND status NOT IN ('Paid','Cancelled') ORDER BY created_at ASC LIMIT 1").get(t.id);
+  if (existing) {
+    const insItem = db.prepare('INSERT INTO order_items (order_id,dish_id,name,price,qty,size,station,notes) VALUES (?,?,?,?,?,?,?,?)');
+    for (const l of lines) {
+      const ex = db.prepare('SELECT * FROM order_items WHERE order_id=? AND dish_id=? AND size=?').get(existing.id, l.dish_id, l.size);
+      if (ex) db.prepare('UPDATE order_items SET qty=qty+? WHERE id=?').run(l.qty, ex.id);
+      else insItem.run(existing.id, l.dish_id, l.name, l.price, l.qty, l.size, l.station, l.notes);
+    }
+    const newSubtotal = db.prepare('SELECT COALESCE(SUM(price*qty),0) s FROM order_items WHERE order_id=?').get(existing.id).s;
+    // New items need cooking again: a Ready/Served order goes back to Preparing.
+    const newStatus = (existing.status === 'Ready' || existing.status === 'Served') ? 'Preparing' : existing.status;
+    db.prepare("UPDATE orders SET subtotal=?, status=?, guest_name=CASE WHEN ?<>'' THEN ? ELSE guest_name END, notes=CASE WHEN ?<>'' THEN ? ELSE notes END, updated_at=datetime('now') WHERE id=?")
+      .run(newSubtotal, newStatus, guestName, guestName, notes, notes, existing.id);
+    logActivity(db, null, 'order_merged', `${existing.order_no} + ${lines.length} item line(s), subtotal ${fmtRs(newSubtotal)}`);
+    return res.json({ ...orderWithItems(db, db.prepare('SELECT * FROM orders WHERE id=?').get(existing.id)), merged: true });
+  }
   const n = db.prepare('SELECT COUNT(*) c FROM orders').get().c + 1;
   const orderNo = `TS-${String(n).padStart(4, '0')}`;
   const ins = db.prepare('INSERT INTO orders (order_no,table_id,guest_name,status,notes,subtotal) VALUES (?,?,?,?,?,?)');
   const row = ins.run(orderNo, t.id, guestName, 'New', notes, subtotal);
   const insItem = db.prepare('INSERT INTO order_items (order_id,dish_id,name,price,qty,size,station,notes) VALUES (?,?,?,?,?,?,?,?)');
   for (const l of lines) insItem.run(row.lastInsertRowid, l.dish_id, l.name, l.price, l.qty, l.size, l.station, l.notes);
-  res.status(201).json(orderWithItems(db, db.prepare('SELECT * FROM orders WHERE id=?').get(row.lastInsertRowid)));
+  res.status(201).json({ ...orderWithItems(db, db.prepare('SELECT * FROM orders WHERE id=?').get(row.lastInsertRowid)), merged: false });
 });
 r.get('/orders/:id', (req, res) => {
   const o = req.db.prepare('SELECT * FROM orders WHERE id=?').get(req.params.id);
@@ -274,6 +293,10 @@ r.post('/bills', optionalAuth, async (req, res) => {
   const db = req.db;
   // Cooks never touch money. A logged-in waiter may only bill their own tables.
   if (req.user?.role === 'cook') return res.status(403).json({ error: 'Role not allowed' });
+  // Owner and manager do NOT record payments — that is the cashier's job.
+  // They can generate a bill (preview/print) from the staff screen instead.
+  // Guests (no token) still pay through the guest Bill & Pay flow.
+  if (req.user?.role === 'owner' || req.user?.role === 'manager') return res.status(403).json({ error: 'Recording payment is the cashier\'s job — owner and manager can generate a bill to show or print, but only the cashier, waiter or guest can record a payment.' });
   const { orderId, splitType = 'equal', people = 1, assignments = [], customAmounts = [], tipPct = 0, tipAmount = null, paymentMethod, email = '' } = req.body || {};
   const METHODS = ['Cash', 'Bank Transfer', 'Card', 'Google Pay', 'EasyPaisa', 'JazzCash'];
   if (!METHODS.includes(paymentMethod)) return res.status(400).json({ error: 'Payment method must be one of: ' + METHODS.join(', ') });

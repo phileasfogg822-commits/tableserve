@@ -36,7 +36,7 @@ export function platformUser(username) {
 // ---------------- per-restaurant schema ----------------
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, role TEXT NOT NULL, name TEXT);
-CREATE TABLE IF NOT EXISTS tables (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT UNIQUE NOT NULL, name TEXT NOT NULL, seats INTEGER NOT NULL DEFAULT 4, pos_x INTEGER NOT NULL DEFAULT 0, pos_y INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1, assigned_waiter TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS tables (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT UNIQUE NOT NULL, name TEXT NOT NULL, seats INTEGER NOT NULL DEFAULT 4, pos_x INTEGER NOT NULL DEFAULT 0, pos_y INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1, assigned_waiter TEXT DEFAULT '', session_status TEXT NOT NULL DEFAULT 'closed', session_started_at TEXT, session_confirmed_by TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS dishes (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, description TEXT DEFAULT '', price INTEGER NOT NULL, category TEXT NOT NULL, spice TEXT DEFAULT 'Mild', veg INTEGER NOT NULL DEFAULT 1, station TEXT DEFAULT 'Fry', sizes TEXT DEFAULT '[]', emoji TEXT DEFAULT '🍽️', deal TEXT DEFAULT '', available INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE IF NOT EXISTS orders (id INTEGER PRIMARY KEY AUTOINCREMENT, order_no TEXT UNIQUE NOT NULL, table_id INTEGER NOT NULL REFERENCES tables(id), guest_name TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'New', notes TEXT DEFAULT '', subtotal INTEGER NOT NULL DEFAULT 0, ready_at TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')));
 CREATE TABLE IF NOT EXISTS order_items (id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL REFERENCES orders(id), dish_id INTEGER, name TEXT NOT NULL, price INTEGER NOT NULL, qty INTEGER NOT NULL DEFAULT 1, size TEXT DEFAULT '', station TEXT DEFAULT 'Fry', status TEXT NOT NULL DEFAULT 'New', notes TEXT DEFAULT '');
@@ -162,6 +162,23 @@ export function openTenant(slug) {
     migrateBills(db);
     const cols = db.prepare('PRAGMA table_info(tables)').all().map(c => c.name);
     if (!cols.includes('assigned_waiter')) db.exec("ALTER TABLE tables ADD COLUMN assigned_waiter TEXT DEFAULT ''");
+    // Table sessions: 'closed' | 'pending' | 'active'. The printed QR never
+    // changes — the session behind it does. A link only works while the
+    // table's session is open. Migration (runs ONLY when the columns are
+    // first added, so a running session is never reset by a restart):
+    // tables with a live order (New/Preparing/Ready/Served) start 'active'
+    // so in-progress meals keep working; a table whose latest order is
+    // Pending starts 'pending'; everything else starts 'closed'.
+    if (!cols.includes('session_status')) {
+      db.exec("ALTER TABLE tables ADD COLUMN session_status TEXT NOT NULL DEFAULT 'closed'");
+      db.exec('ALTER TABLE tables ADD COLUMN session_started_at TEXT');
+      db.exec("ALTER TABLE tables ADD COLUMN session_confirmed_by TEXT DEFAULT ''");
+      for (const t of db.prepare('SELECT * FROM tables').all()) {
+        const latest = db.prepare('SELECT * FROM orders WHERE table_id=? ORDER BY created_at DESC, id DESC LIMIT 1').get(t.id);
+        const st = !latest ? 'closed' : ['New', 'Preparing', 'Ready', 'Served'].includes(latest.status) ? 'active' : latest.status === 'Pending' ? 'pending' : 'closed';
+        db.prepare('UPDATE tables SET session_status=? WHERE id=?').run(st, t.id);
+      }
+    }
     // Calls gained a kind ('help' | 'bill') — the "Ask for Bill" button is a
     // bill-request call, not a call for help.
     const callCols = db.prepare('PRAGMA table_info(calls)').all().map(c => c.name);
@@ -268,10 +285,13 @@ export function floorStatus(db, table) {
   const order = latest && !['Cancelled', 'Closed'].includes(latest.status) ? latest : null;
   // Table status: Occupied while an open order exists, Available once the
   // order is Closed (or there is no order). A call for help overrides it;
-  // a bill request shows as Bill Requested.
+  // a bill request shows as Bill Requested. A HELD order (Pending — the
+  // waiter has not confirmed the customer is seated yet) shows as
+  // Awaiting Confirmation, so the waiter can spot it on the floor.
   let status = 'Available';
   if (openCall || ackCall) status = 'Needs Help';
   else if (billRequest) status = 'Bill Requested';
+  else if (order && order.status === 'Pending') status = 'Awaiting Confirmation';
   else if (order) status = 'Occupied';
   const withReady = order ? { ...orderWithItems(db, order), ready_min: readyMin(order), ready_overdue: readyOverdue(order) } : null;
   return { status, openCall: openCall || ackCall || null, billRequest: billRequest || null, order: withReady };
@@ -304,6 +324,13 @@ export function checkReadyReminders(db) {
     created++;
   }
   return created;
+}
+// Set a table's session state. 'active' records when it was opened and by
+// whom (the waiter who confirmed the seating, or opened the table).
+// 'pending' / 'closed' clear the opening record.
+export function setSession(db, tableId, status, by = '') {
+  if (status === 'active') db.prepare("UPDATE tables SET session_status='active', session_started_at=datetime('now'), session_confirmed_by=? WHERE id=?").run(by, tableId);
+  else db.prepare('UPDATE tables SET session_status=?, session_started_at=NULL, session_confirmed_by=? WHERE id=?').run(status, '', tableId);
 }
 // Tables a waiter may see. Other roles see all tables.
 export function waiterTableIds(db, user) {

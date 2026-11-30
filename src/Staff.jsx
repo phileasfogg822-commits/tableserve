@@ -115,6 +115,23 @@ export default function Staff({ user, slug, onLogout }) {
     if (!confirm(`Close ${orderNo || 'this order'}? The table will be free for the next customer.`)) return;
     try { await api(`${base}/orders/${id}/status`, { method: 'PATCH', body: JSON.stringify({ status: 'Closed' }) }); setMsg(`${orderNo || 'Order'} closed — the table is free for the next customer.`); setBillGen(null); load(); } catch (e) { setMsg(e.message); }
   }
+  // Table sessions — the waiter confirms the seating. A held (Pending)
+  // order is NOT on the kitchen screen: confirm it only if the customer
+  // is really seated at that table (check the table number, the dishes
+  // and the time). Decline it if nobody is there — it is cancelled and
+  // never reaches the kitchen. "Open table" opens a table proactively
+  // when customers sit down, so the first order goes straight to the
+  // kitchen with no confirm step.
+  async function confirmSeating(id, orderNo) {
+    try { await api(`${base}/orders/${id}/confirm`, { method: 'POST' }); setMsg(`Seating confirmed — ${orderNo} is in the kitchen now.`); load(); } catch (e) { setMsg(e.message); }
+  }
+  async function declineSeating(id, orderNo) {
+    if (!confirm(`No customer is seated at this table? Decline ${orderNo} — it will be cancelled and will never reach the kitchen.`)) return;
+    try { await api(`${base}/orders/${id}/decline`, { method: 'POST' }); setMsg(`${orderNo} declined — cancelled, table session closed.`); load(); } catch (e) { setMsg(e.message); }
+  }
+  async function openTable(code) {
+    try { const r = await api(`${base}/tables/${code}/open`, { method: 'POST' }); setMsg(r.confirmed_order ? `Table ${code} opened — order ${r.confirmed_order.order_no} confirmed and sent to the kitchen.` : `Table ${code} is now open for seating.`); load(); } catch (e) { setMsg(e.message); }
+  }
   async function setItemStatus(id, status) { try { await api(`${base}/order-items/${id}/status`, { method: 'PATCH', body: JSON.stringify({ status }) }); load(); } catch (e) { setMsg(e.message); } }
   async function resolveCall(id, status) { try { await api(`${base}/calls/${id}`, { method: 'PATCH', body: JSON.stringify({ status }) }); load(); } catch (e) { setMsg(e.message); } }
   async function toggleDish(d) { try { await api(`${base}/admin/dishes/${d.id}`, { method: 'PATCH', body: JSON.stringify({ available: !d.available }) }); load(); } catch (e) { setMsg(e.message); } }
@@ -319,8 +336,18 @@ export default function Staff({ user, slug, onLogout }) {
           </button>)}
         </div>
         {selTable && <div className="card"><h3>{selTable.name} — {selTable.status}</h3>
+          {/* Table session: the QR never changes, the session does. A closed
+              session means nobody is seated yet — the waiter opens the table
+              when customers sit down. A held order needs seating confirmation. */}
+          {selTable.session_status === 'closed' && <p>🔒 Session closed — this table is not open for seating yet. {(user.role === 'waiter' || isOwnerManager) && <button className="btn primary" onClick={() => openTable(selTable.code)}>🔓 Open table</button>}</p>}
+          {selTable.session_status && selTable.session_status !== 'closed' && <p className="muted">Session: {selTable.session_status}{selTable.session_started_at ? ` since ${new Date(selTable.session_started_at).toLocaleTimeString()}` : ''}{selTable.session_confirmed_by ? ` · opened by ${selTable.session_confirmed_by}` : ''}</p>}
           {selTable.order ? <>
             <p>Order {selTable.order.order_no} · <span className={`pill ${selTable.order.status}`}>{selTable.order.status}</span> · {rs(selTable.order.subtotal)}</p>
+            {selTable.order.status === 'Pending' && <div>
+              <p>⏳ <b>This order is HELD — it is NOT on the kitchen screen.</b> Confirm only if the customer is really seated at {selTable.name} (check the dishes and the time below).</p>
+              <button className="btn primary" onClick={() => confirmSeating(selTable.order.id, selTable.order.order_no)}>✅ Confirm seating — send to kitchen</button>{' '}
+              <button className="btn warn" onClick={() => declineSeating(selTable.order.id, selTable.order.order_no)}>❌ Not seated — decline</button>
+            </div>}
             {selTable.order.ready_overdue && <p>🔴 <b>Ready {selTable.order.ready_min} min — serve it now!</b></p>}
             {selTable.order.items.map(i => <p key={i.id}>{i.qty}× {i.name}{i.size ? ` (${i.size})` : ''} — {rs(i.price * i.qty)} · {i.status}</p>)}
             {(() => { const a = nextOrderAction(selTable.order); return a && !(a.status === 'Closed' && isOwnerManager) ? <button className="btn" onClick={() => setOrderStatus(selTable.order.id, a.status)}>{a.label}</button> : null; })()}{' '}
@@ -361,6 +388,15 @@ export default function Staff({ user, slug, onLogout }) {
 
       {tab === 'orders' && <div className="card"><h3>Open orders — one per table (latest 50)</h3>
         <p className="muted">A table never has a queue: a second order at the same table is added to its one open order. Paid / Closed / Cancelled orders are in History below, and in the daily report.</p>
+        {orders.filter(o => o.status === 'Pending').length > 0 && <div className="card">
+          <h3>⏳ Waiting for seating confirmation</h3>
+          <p className="muted">These orders are HELD — they are NOT on the kitchen screen and the cook cannot see them. Confirm only if the customer is really seated at that table (check the table number, the dishes and the time). If nobody is there, decline it.</p>
+          {orders.filter(o => o.status === 'Pending').map(o => <div key={o.id}>
+            <p><b>{o.table_code}</b> · Order {o.order_no} · placed {new Date(o.created_at).toLocaleTimeString()} · {rs(o.subtotal)}<br />{o.items.map(i => `${i.qty}× ${i.name}`).join(', ')}</p>
+            <button className="btn primary" onClick={() => confirmSeating(o.id, o.order_no)}>✅ Confirm seating — send to kitchen</button>{' '}
+            <button className="btn warn" onClick={() => declineSeating(o.id, o.order_no)}>❌ Not seated — decline</button>
+          </div>)}
+        </div>}
         {isOwnerManager && editOrderId && (() => { const o = orders.find(x => x.id === editOrderId); if (!o) return null; return (
           <div className="card">
             <h3>✏️ Edit {o.order_no} — {o.table_code} ({o.status}) · {rs(o.subtotal)}</h3>
@@ -411,7 +447,7 @@ export default function Staff({ user, slug, onLogout }) {
       </div>}
 
       {tab === 'tables' && <div className="card"><h3>Tables & QR codes — printable sheet</h3>
-        <p className="muted">Customers only — each QR is a plain web link, so any phone camera / scan app opens that table's menu and order page. No login, no staff access from a QR scan.</p>
+        <p className="muted">Customers only — each QR is a plain web link, so any phone camera / scan app opens that table's menu and order page. No login, no staff access from a QR scan. <b>QR codes never change — the session behind them does.</b> A link only works while the table's session is open: the waiter confirms the first order (or opens the table), and the link stops working when the manager closes the table.</p>
         <button className="btn" onClick={() => window.print()}>🖨️ Print QR sheet</button>
         {(user.role === 'owner' || user.role === 'manager') && <div className="form-row"><input placeholder="Code e.g. T09" value={newTable.code} onChange={e => setNewTable({ ...newTable, code: e.target.value })} /><input placeholder="Name" value={newTable.name} onChange={e => setNewTable({ ...newTable, name: e.target.value })} /><input type="number" placeholder="Seats" value={newTable.seats} onChange={e => setNewTable({ ...newTable, seats: parseInt(e.target.value) || 4 })} /><button className="btn primary" onClick={addTable}>Add table</button></div>}
         <div className="qr-grid">{tables.map(t => <div key={t.id} className="qr-card">

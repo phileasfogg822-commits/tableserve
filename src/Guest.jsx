@@ -20,6 +20,8 @@ export default function Guest({ code, slug }) {
   const [q, setQ] = useState('');
   const [cart, setCart] = useState([]); // {dishId,name,price,size,qty,station,notes}
   const [order, setOrder] = useState(null);
+  const [session, setSession] = useState('closed'); // this table's session: 'closed' | 'pending' | 'active' — the QR never changes, the session does
+  const [closedUnderMe, setClosedUnderMe] = useState(false); // this page saw the manager close the table: ordering stays disabled until the session is active again (a fresh scan by a new customer is unaffected)
   const [myOrders, setMyOrders] = useState([]);
   const [guestName, setGuestName] = useState('');
   const [notes, setNotes] = useState('');
@@ -61,6 +63,7 @@ export default function Guest({ code, slug }) {
     setReceiptEmail(''); setEmailMsg(''); setCallMsg('');
     setTab('menu'); setCat('All');
     if (msg) showToast(msg);
+    setClosedUnderMe(true); // ordering stays disabled on THIS page until the waiter opens the table again
   }
   const [receiptEmail, setReceiptEmail] = useState('');
   const [emailMsg, setEmailMsg] = useState('');
@@ -82,7 +85,7 @@ export default function Guest({ code, slug }) {
   }
 
   useEffect(() => {
-    api(`${base}/table/${code}`).then(t => { setTable(t); setPeople(t.seats || 4); }).catch(e => setErr(e.message));
+    api(`${base}/table/${code}`).then(t => { setTable(t); setPeople(t.seats || 4); setSession(t.session_status || 'closed'); }).catch(e => setErr(e.message));
     api(`${base}/menu`).then(setMenu).catch(e => setErr(e.message));
     // Open orders AND a Paid-but-not-yet-closed order come back from the
     // server: after paying, the same customer still sees their bill. A
@@ -133,7 +136,12 @@ export default function Guest({ code, slug }) {
     return () => clearInterval(t);
   }, [order?.id]);
   useEffect(() => {
-    const t = setInterval(() => api(`${base}/table/${code}/orders`).then(os => setMyOrders((os || []).filter(o => !['Closed', 'Cancelled'].includes(o.status)))).catch(() => {}), 5000);
+    const t = setInterval(() => {
+      api(`${base}/table/${code}/orders`).then(os => setMyOrders((os || []).filter(o => !['Closed', 'Cancelled'].includes(o.status)))).catch(() => {});
+      // Keep the session state live: a table the waiter just opened becomes
+      // orderable again, and a closed one stops taking orders on this page.
+      api(`${base}/table/${code}/session`).then(s => { setSession(s.session_status || 'closed'); if (s.session_status === 'active') setClosedUnderMe(false); }).catch(() => {});
+    }, 5000);
     return () => clearInterval(t);
   }, [code]);
 
@@ -155,11 +163,18 @@ export default function Guest({ code, slug }) {
   function changeQty(idx, d) { setCart(c => c.map((i, j) => j === idx ? { ...i, qty: Math.max(0, i.qty + d) } : i).filter(i => i.qty > 0)); }
 
   async function placeOrder() {
+    // This table was just closed under this page: ordering stays disabled
+    // until the waiter opens it again. A fresh scan (a new customer) is
+    // unaffected — their first order is held for waiter confirmation.
+    if (closedUnderMe && session !== 'active') { showToast('This table has been closed — please ask your waiter to open it for the next guests.', true); return; }
     try {
       const names = cart.map(i => `${i.qty}× ${i.name}`).join(', ');
-      const o = await api(`${base}/orders`, { method: 'POST', body: JSON.stringify({ tableCode: code, items: cart.map(i => ({ dishId: i.dishId, qty: i.qty, size: i.size })), guestName, notes }) });
+      // noAuth: the guest order must NEVER carry a staff token (a browser
+      // where staff is logged in would otherwise bypass the seating hold).
+      const o = await api(`${base}/orders`, { method: 'POST', noAuth: true, body: JSON.stringify({ tableCode: code, items: cart.map(i => ({ dishId: i.dishId, qty: i.qty, size: i.size })), guestName, notes }) });
       setOrder(o); setMyOrders(m => [o, ...m.filter(x => x.id !== o.id)]); setCart([]); setTab('menu'); setBillGen(null); setBill(null);
-      showToast(o.merged ? `Added to your order ${o.order_no} — the kitchen has the new items! 🍽️` : `Order ${o.order_no} sent to the kitchen — ${names} on the way! 🍽️`);
+      if (o.status === 'Pending') showToast(`Order ${o.order_no} received — waiting for your waiter to confirm your table ⏳`);
+      else showToast(o.merged ? `Added to your order ${o.order_no} — the kitchen has the new items! 🍽️` : `Order ${o.order_no} sent to the kitchen — ${names} on the way! 🍽️`);
     } catch (e) { showToast(e.message, true); }
   }
   async function callWaiter() {
@@ -181,14 +196,14 @@ export default function Guest({ code, slug }) {
     if (!order) return;
     try {
       const assignments = splitType === 'by-item' ? (order.items || []).map(i => ({ itemId: i.id, person: assign[i.id] || 1 })) : []; // every item assigned — unassigned go to Person 1, so the split always adds up to the total
-      const b = await api(`${base}/bills/generate`, { method: 'POST', body: JSON.stringify({ orderId: order.id, splitType, people: splitType === 'none' ? 1 : people, tipAmount: Math.max(0, parseInt(tipAmt) || 0), assignments, customAmounts: splitType === 'custom' ? customAmounts : [] }) });
+      const b = await api(`${base}/bills/generate`, { method: 'POST', noAuth: true, body: JSON.stringify({ orderId: order.id, splitType, people: splitType === 'none' ? 1 : people, tipAmount: Math.max(0, parseInt(tipAmt) || 0), assignments, customAmounts: splitType === 'custom' ? customAmounts : [] }) });
       setBillGen(b); setPayMsg(b.already_existed ? 'Bill was already generated for this order.' : 'Bill generated — pay online in the app or cash to your waiter.');
     } catch (e) { setPayMsg(e.message); }
   }
   async function pay() {
     if (!order || !billGen || billGen.status !== 'generated') { setPayMsg('Generate the bill first'); return; }
     try {
-      const b = await api(`${base}/bills`, { method: 'POST', body: JSON.stringify({ orderId: order.id, paymentMethod: method, email }) });
+      const b = await api(`${base}/bills`, { method: 'POST', noAuth: true, body: JSON.stringify({ orderId: order.id, paymentMethod: method, email }) });
       setBill(b); setBillGen(b); setPayMsg(b.email_sent ? `Paid — receipt emailed to ${email}. You earned ${b.points_earned} points!` : `Paid ${rs(b.total)} by ${method}. You earned ${b.points_earned} points!` + (b.email_error ? ` (${b.email_error})` : ''));
       setOrder({ ...order, status: 'Paid' });
     } catch (e) { setPayMsg(e.message); }
@@ -314,8 +329,8 @@ export default function Guest({ code, slug }) {
           Paid-not-closed order for this table, never old Paid orders.
           Hidden while the Orders screen is open: that screen shows the
           same single order, so the order is never rendered twice. */}
-      {order && tab !== 'orders' && (() => { const w = waitInfo(order); return <div className="order-status"><b>Order {order.order_no}</b> — <span className={`pill ${order.status}`}>{order.status}</span> · placed {new Date(order.created_at).toLocaleTimeString()} · {w.done ? `waited ${w.elapsedMin} min` : `waiting ${w.elapsedMin} min · about ${w.etaMin} min left`} · {rs(order.subtotal)}<br />{order.items.map(i => `${i.qty}× ${i.name}`).join(', ')}</div>; })()}
-      {!order && tab !== 'orders' && <p className="muted">No order at this table yet — pick a dish below to start one.</p>}
+      {order && tab !== 'orders' && (() => { const w = waitInfo(order); return <div className="order-status"><b>Order {order.order_no}</b> — <span className={`pill ${order.status}`}>{order.status}</span> · placed {new Date(order.created_at).toLocaleTimeString()} · {w.done ? `waited ${w.elapsedMin} min` : `waiting ${w.elapsedMin} min · about ${w.etaMin} min left`} · {rs(order.subtotal)}<br />{order.items.map(i => `${i.qty}× ${i.name}`).join(', ')}{order.status === 'Pending' && <><br />⏳ <b>Waiting for your waiter to confirm your table</b> — your order goes to the kitchen once confirmed.</>}</div>; })()}
+      {!order && tab !== 'orders' && <p className="muted">No order at this table yet — pick a dish below to start one.{session === 'closed' && !closedUnderMe && ' Your waiter will confirm your table when you place your first order.'}{closedUnderMe && session !== 'active' && ' This table has been closed — please ask your waiter to open it.'}</p>}
 
       <section className="hero">
         <span className="hero-pill">● LIVE AT YOUR TABLE</span>
@@ -361,7 +376,7 @@ export default function Guest({ code, slug }) {
           {cart.map((i, idx) => <div key={idx} className="cart-row"><span>{i.qty}× {i.name}{i.size ? ` (${i.size})` : ''}</span><span>{rs(i.price * i.qty)}</span><span><button onClick={() => changeQty(idx, -1)}>−</button> <button onClick={() => changeQty(idx, 1)}>+</button></span></div>)}
           <input placeholder="Your name (optional)" value={guestName} onChange={e => setGuestName(e.target.value)} />
           <input placeholder="Notes for the kitchen (e.g. less spicy)" value={notes} onChange={e => setNotes(e.target.value)} />
-          <button className="btn primary big" onClick={placeOrder}>Place order — {rs(cartTotal)}</button>
+          <button className="btn primary big" onClick={placeOrder} disabled={closedUnderMe && session !== 'active'}>Place order — {rs(cartTotal)}</button>
           <p className="muted">Order goes straight to the kitchen. Staff confirm it with one tap.</p>
         </div>}
         {/* No history list: the guest sees only the current order, once,
@@ -370,7 +385,7 @@ export default function Guest({ code, slug }) {
 
       {tab === 'orders' && <div className="card">
         <h2>📋 Your order</h2>
-        {order ? (() => { const w = waitInfo(order); return <p>{order.order_no} · <span className={`pill ${order.status}`}>{order.status}</span> · placed {new Date(order.created_at).toLocaleTimeString()} · {w.done ? `waited ${w.elapsedMin} min` : `waiting ${w.elapsedMin} min · about ${w.etaMin} min left`} · {rs(order.subtotal)} · {order.items.map(i => `${i.qty}× ${i.name}`).join(', ')}</p>; })() : <p className="muted">No order at this table yet — pick a dish from the Menu tab.</p>}
+        {order ? (() => { const w = waitInfo(order); return <p>{order.order_no} · <span className={`pill ${order.status}`}>{order.status}</span> · placed {new Date(order.created_at).toLocaleTimeString()} · {w.done ? `waited ${w.elapsedMin} min` : `waiting ${w.elapsedMin} min · about ${w.etaMin} min left`} · {rs(order.subtotal)} · {order.items.map(i => `${i.qty}× ${i.name}`).join(', ')}{order.status === 'Pending' && ' — ⏳ waiting for your waiter to confirm your table'}</p>; })() : <p className="muted">No order at this table yet — pick a dish from the Menu tab.</p>}
         <button className="btn primary" onClick={() => setTab('menu')}>Back to menu</button>
       </div>}
 
@@ -393,7 +408,8 @@ export default function Guest({ code, slug }) {
       {tab === 'bill' && <div className="card">
         <h2>🧾 Bill & Pay</h2>
         {!order && <p>No open order at this table yet. Place an order from the Menu tab first.</p>}
-        {order && !['Closed', 'Cancelled'].includes(order.status) && !billGen && <>
+        {order && !['Closed', 'Cancelled'].includes(order.status) && order.status === 'Pending' && <p>⏳ <b>Your order is waiting for your waiter to confirm your table.</b> The bill will be available once it is confirmed and in the kitchen.</p>}
+        {order && !['Closed', 'Cancelled', 'Pending'].includes(order.status) && !billGen && <>
           <p>Order {order.order_no} · Subtotal <b>{rs(order.subtotal)}</b></p>
           {(!billGen || billGen.status !== 'generated') && <>
             <p className="muted">Step 1 — generate your bill first. The waiter can also generate it for you — or tap 🧾 Ask for Bill above and the waiter will come.</p>

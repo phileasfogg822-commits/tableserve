@@ -172,3 +172,15 @@ Tailscale tunnel route that works from this VM: SSH to `deploy@172.28.0.1`
 
 - **Windows desktop app** (Tauri 2 + local SQLite, offline-first, syncs to this cloud) — plan/scaffold only.
 - **Android tablet APK** (native Kotlin/Jetpack Compose, waiter-focused) — plan/scaffold only.
+
+## Table sessions — nobody can order from outside the restaurant
+
+One printed QR per table, forever — what rotates is the table's **session** on the server, not the QR code. A table's session is `closed` | `pending` | `active`:
+
+- **Closed** — nobody is seated. The link only works to browse; the first order is held (see below). The manager closing a table (✅ Mark table Available) ends the session, so a saved link from home stops working.
+- **Pending** — a customer scanned and placed a first order, but the waiter has not confirmed they are seated yet. The order is **HELD** (status `Pending`): it never appears on the KDS and the cook never sees it.
+- **Active** — the waiter confirmed the seating (or opened the table proactively, or took the order at the table). The held order becomes `New` and goes to the kitchen; further orders in the same session go straight to the kitchen.
+
+Flow: customer scans → places an order → order is held → that table's waiter gets a "Confirm seating" alert (table, dishes, time — confirm the RIGHT table) → waiter taps ✅ Confirm seating → order goes to the kitchen. If nobody is there, the waiter taps ❌ Not seated — the order is cancelled and never reaches the kitchen. No PIN, no GPS/location, no Wi-Fi check. A staff order (waiter/owner/manager taking the order at the table) confirms by itself, because the waiter is standing at the table.
+
+Pipeline: `Pending → New → Preparing → Ready → Served → Paid → Closed`. The one-way rule applies from `New` onward; the manager can still close an order at any stage.

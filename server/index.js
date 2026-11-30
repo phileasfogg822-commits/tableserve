@@ -14,7 +14,7 @@ import {
   ensureBoot, openTenant, getRestaurant, listRestaurants, createRestaurant,
   platformUser, normalizeRole, ROLES, tableByCode, getSetting, setSetting,
   dishRow, orderWithItems, floorStatus, waiterTableIds, logActivity, fmtRs, notify,
-  checkReadyReminders, readyMin, readyOverdue,
+  checkReadyReminders, readyMin, readyOverdue, setSession,
 } from './db.js';
 
 ensureBoot();
@@ -138,11 +138,29 @@ r.get('/table/:code/qr', async (req, res) => {
 });
 
 // ---------- orders (guest) ----------
-r.post('/orders', (req, res) => {
+// TABLE SESSIONS — the printed QR never changes; the session behind it
+// does. A table's session is 'closed' | 'pending' | 'active'. No order
+// reaches the waiter/cook unless the customer is inside the restaurant,
+// seated at that specific table: the first order at a table with no active
+// session is HELD (status 'Pending') — it never appears on the KDS and the
+// cook never sees it — until that table's waiter confirms the customer is
+// seated (POST /orders/:id/confirm) or opens the table proactively
+// (POST /tables/:code/open). A staff order (waiter/owner/manager taking
+// the order at the table — recognised by the staff token on the request)
+// confirms by itself: the waiter is standing at the table. Cooks and
+// cashiers never place orders. No PIN, no GPS, no Wi-Fi check anywhere.
+r.post('/orders', optionalAuth, (req, res) => {
   const db = req.db;
   const { tableCode, items, guestName = '', notes = '' } = req.body || {};
   const t = tableByCode(db, tableCode || '');
   if (!t) return res.status(400).json({ error: 'Unknown table code' });
+  const staffOrder = !!req.user && ['waiter', 'owner', 'manager'].includes(req.user.role);
+  if (req.user && !staffOrder) return res.status(403).json({ error: 'Role not allowed' });
+  if (staffOrder && req.user.role === 'waiter') {
+    const ids = waiterTableIds(db, req.user);
+    if (ids && !ids.includes(t.id)) return res.status(403).json({ error: 'That table is not yours' });
+  }
+  const session = t.session_status || 'closed';
   if (!Array.isArray(items) || !items.length) return res.status(400).json({ error: 'Cart is empty' });
   let subtotal = 0; const lines = [];
   for (const it of items) {
@@ -170,9 +188,17 @@ r.post('/orders', (req, res) => {
     }
     const newSubtotal = db.prepare('SELECT COALESCE(SUM(price*qty),0) s FROM order_items WHERE order_id=?').get(existing.id).s;
     // New items need cooking again: a Ready/Served order goes back to Preparing.
-    const newStatus = (existing.status === 'Ready' || existing.status === 'Served') ? 'Preparing' : existing.status;
+    let newStatus = (existing.status === 'Ready' || existing.status === 'Served') ? 'Preparing' : existing.status;
+    // A held order is confirmed the moment the waiter opens the table (or
+    // takes the order at it): it becomes a real order and goes to the KDS.
+    // Otherwise a held order stays held — more items, still no kitchen.
+    let confirmedNow = false;
+    if (existing.status === 'Pending' && (staffOrder || session === 'active')) { newStatus = 'New'; confirmedNow = true; }
     db.prepare("UPDATE orders SET subtotal=?, status=?, guest_name=CASE WHEN ?<>'' THEN ? ELSE guest_name END, notes=CASE WHEN ?<>'' THEN ? ELSE notes END, updated_at=datetime('now') WHERE id=?")
       .run(newSubtotal, newStatus, guestName, guestName, notes, notes, existing.id);
+    if (confirmedNow) setSession(db, t.id, 'active', req.user?.username || '');
+    else if (existing.status === 'Pending') setSession(db, t.id, 'pending');
+    else if (session === 'closed') setSession(db, t.id, 'active', req.user?.username || '');
     // The bill changed: any unpaid generated bill for this order is void, so
     // it must be generated again from the new total.
     const voided = db.prepare("SELECT id FROM bills WHERE order_id=? AND status='generated'").all(existing.id);
@@ -181,9 +207,16 @@ r.post('/orders', (req, res) => {
       db.prepare('DELETE FROM bills WHERE id=?').run(v.id);
     }
     logActivity(db, null, 'order_merged', `${existing.order_no} + ${lines.length} item line(s), subtotal ${fmtRs(newSubtotal)}`);
-    notify(db, { audience: 'cook', tableId: t.id, orderId: existing.id, kind: 'order_placed', message: `🍳 More items for ${existing.order_no} — ${t.name}: ${lines.map(l => `${l.qty}× ${l.name}`).join(', ')} (now ${fmtRs(newSubtotal)})` });
-    notify(db, { audience: 'waiter', tableId: t.id, orderId: existing.id, kind: 'order_placed', message: `📋 ${t.name} added to ${existing.order_no} — ${lines.map(l => `${l.qty}× ${l.name}`).join(', ')} (now ${fmtRs(newSubtotal)})` });
-    return res.json({ ...orderWithItems(db, db.prepare('SELECT * FROM orders WHERE id=?').get(existing.id)), merged: true });
+    // A held order must NEVER notify the cook — the kitchen does not exist
+    // for it until the waiter confirms. The waiter hears about every
+    // addition either way.
+    if (existing.status === 'Pending' && !confirmedNow) {
+      notify(db, { audience: 'waiter', tableId: t.id, orderId: existing.id, kind: 'order_placed', message: `📋 ${t.name} added to held order ${existing.order_no} — ${lines.map(l => `${l.qty}× ${l.name}`).join(', ')} (still waiting for seating confirmation)` });
+    } else {
+      notify(db, { audience: 'cook', tableId: t.id, orderId: existing.id, kind: 'order_placed', message: `🍳 More items for ${existing.order_no} — ${t.name}: ${lines.map(l => `${l.qty}× ${l.name}`).join(', ')} (now ${fmtRs(newSubtotal)})` });
+      notify(db, { audience: 'waiter', tableId: t.id, orderId: existing.id, kind: 'order_placed', message: `📋 ${t.name} added to ${existing.order_no} — ${lines.map(l => `${l.qty}× ${l.name}`).join(', ')} (now ${fmtRs(newSubtotal)})` });
+    }
+    return res.json({ ...orderWithItems(db, db.prepare('SELECT * FROM orders WHERE id=?').get(existing.id)), merged: true, held: newStatus === 'Pending' });
   }
   // Order numbers come from the HIGHEST existing number, not COUNT(*) —
   // COUNT collides after old orders are deleted (e.g. live: 4 orders left
@@ -191,14 +224,28 @@ r.post('/orders', (req, res) => {
   const n = db.prepare("SELECT COALESCE(MAX(CAST(substr(order_no, 4) AS INTEGER)), 0) m FROM orders").get().m + 1;
   const orderNo = `TS-${String(n).padStart(4, '0')}`;
   const ins = db.prepare('INSERT INTO orders (order_no,table_id,guest_name,status,notes,subtotal) VALUES (?,?,?,?,?,?)');
-  const row = ins.run(orderNo, t.id, guestName, 'New', notes, subtotal);
+  // First order at a table with no active session is HELD (Pending): it
+  // does not exist for the kitchen until the waiter confirms the customer
+  // is seated at that table. A staff order, or a table whose session is
+  // already active, goes straight to New.
+  const held = !staffOrder && session !== 'active';
+  const startStatus = held ? 'Pending' : 'New';
+  const row = ins.run(orderNo, t.id, guestName, startStatus, notes, subtotal);
+  if (held) setSession(db, t.id, 'pending');
+  else if (session !== 'active') setSession(db, t.id, 'active', req.user?.username || '');
   const insItem = db.prepare('INSERT INTO order_items (order_id,dish_id,name,price,qty,size,station,notes) VALUES (?,?,?,?,?,?,?,?)');
   for (const l of lines) insItem.run(row.lastInsertRowid, l.dish_id, l.name, l.price, l.qty, l.size, l.station, l.notes);
-  // Order placed: the kitchen and the waiter are NOTIFIED (KDS alone is not
-  // a notification) — cook sees it in their alerts, waiter in theirs.
-  notify(db, { audience: 'cook', tableId: t.id, orderId: row.lastInsertRowid, kind: 'order_placed', message: `🍳 New order ${orderNo} — ${t.name}: ${lines.map(l => `${l.qty}× ${l.name}`).join(', ')} (${fmtRs(subtotal)})` });
-  notify(db, { audience: 'waiter', tableId: t.id, orderId: row.lastInsertRowid, kind: 'order_placed', message: `📋 New order ${orderNo} at ${t.name} — ${lines.length} item line(s), ${fmtRs(subtotal)}` });
-  res.status(201).json({ ...orderWithItems(db, db.prepare('SELECT * FROM orders WHERE id=?').get(row.lastInsertRowid)), merged: false });
+  if (held) {
+    // Held: ONLY the waiter is told — and told to check the table first.
+    // The cook hears nothing; the order is not on the KDS.
+    notify(db, { audience: 'waiter', tableId: t.id, orderId: row.lastInsertRowid, kind: 'confirm_seating', message: `👋 New order ${orderNo} at ${t.name} needs seating confirmation — ${lines.map(l => `${l.qty}× ${l.name}`).join(', ')} (${fmtRs(subtotal)}), placed ${new Date().toLocaleTimeString()}. Confirm they are seated at the RIGHT table!` });
+  } else {
+    // Order placed: the kitchen and the waiter are NOTIFIED (KDS alone is not
+    // a notification) — cook sees it in their alerts, waiter in theirs.
+    notify(db, { audience: 'cook', tableId: t.id, orderId: row.lastInsertRowid, kind: 'order_placed', message: `🍳 New order ${orderNo} — ${t.name}: ${lines.map(l => `${l.qty}× ${l.name}`).join(', ')} (${fmtRs(subtotal)})` });
+    notify(db, { audience: 'waiter', tableId: t.id, orderId: row.lastInsertRowid, kind: 'order_placed', message: `📋 New order ${orderNo} at ${t.name} — ${lines.length} item line(s), ${fmtRs(subtotal)}` });
+  }
+  res.status(201).json({ ...orderWithItems(db, db.prepare('SELECT * FROM orders WHERE id=?').get(row.lastInsertRowid)), merged: false, held });
 });
 r.get('/orders/:id', (req, res) => {
   const o = req.db.prepare('SELECT * FROM orders WHERE id=?').get(req.params.id);
@@ -221,6 +268,83 @@ r.get('/table/:code/orders', (req, res) => {
   res.json([orderWithItems(req.db, latest)]);
 });
 
+// ---------- table sessions: waiter confirms the seating ----------
+// Confirm seating: a held (Pending) order becomes a real order (New) and
+// the table's session becomes active — only then does the kitchen hear
+// about it. The waiter confirms ONLY their own tables (owner/manager any
+// table); the confirm screen shows table, items and time so the waiter
+// confirms the RIGHT table. Every confirm/decline is logged.
+r.post('/orders/:id/confirm', auth(['owner', 'manager', 'waiter']), (req, res) => {
+  const db = req.db;
+  const o = db.prepare('SELECT * FROM orders WHERE id=?').get(req.params.id);
+  if (!o) return res.status(404).json({ error: 'Order not found' });
+  if (o.status !== 'Pending') return res.status(400).json({ error: `Order is ${o.status} — only a held (Pending) order can be confirmed` });
+  if (req.user.role === 'waiter') {
+    const ids = waiterTableIds(db, req.user);
+    if (ids && !ids.includes(o.table_id)) return res.status(403).json({ error: 'That table is not yours' });
+  }
+  db.prepare("UPDATE orders SET status='New', updated_at=datetime('now') WHERE id=?").run(o.id);
+  setSession(db, o.table_id, 'active', req.user.username);
+  const order = orderWithItems(db, db.prepare('SELECT * FROM orders WHERE id=?').get(o.id));
+  const table = db.prepare('SELECT * FROM tables WHERE id=?').get(o.table_id);
+  logActivity(db, req.user, 'session_confirm', `${o.order_no} confirmed at ${table?.name || o.table_id} by ${req.user.username} — session active`);
+  notify(db, { audience: 'cook', tableId: o.table_id, orderId: o.id, kind: 'order_placed', message: `🍳 Order ${o.order_no} confirmed — ${table?.name || o.table_id}: ${order.items.map(i => `${i.qty}× ${i.name}`).join(', ')} (${fmtRs(o.subtotal)})` });
+  notify(db, { audience: 'waiter', tableId: o.table_id, orderId: o.id, kind: 'order_confirmed', message: `✅ ${o.order_no} at ${table?.name || o.table_id} confirmed — in the kitchen now.` });
+  notify(db, { audience: 'customer', tableId: o.table_id, orderId: o.id, kind: 'order_confirmed', message: `✅ Your table is confirmed — order ${o.order_no} is in the kitchen!` });
+  res.json(order);
+});
+// Decline seating: nobody is at that table (wrong-table scan, or ordering
+// from home) — the held order is cancelled, never reaches the kitchen, and
+// the table's session goes back to closed.
+r.post('/orders/:id/decline', auth(['owner', 'manager', 'waiter']), (req, res) => {
+  const db = req.db;
+  const o = db.prepare('SELECT * FROM orders WHERE id=?').get(req.params.id);
+  if (!o) return res.status(404).json({ error: 'Order not found' });
+  if (o.status !== 'Pending') return res.status(400).json({ error: `Order is ${o.status} — only a held (Pending) order can be declined` });
+  if (req.user.role === 'waiter') {
+    const ids = waiterTableIds(db, req.user);
+    if (ids && !ids.includes(o.table_id)) return res.status(403).json({ error: 'That table is not yours' });
+  }
+  db.prepare("UPDATE orders SET status='Cancelled', updated_at=datetime('now') WHERE id=?").run(o.id);
+  setSession(db, o.table_id, 'closed');
+  const table = db.prepare('SELECT * FROM tables WHERE id=?').get(o.table_id);
+  logActivity(db, req.user, 'session_decline', `${o.order_no} declined at ${table?.name || o.table_id} by ${req.user.username} — no customer seated, session closed`);
+  notify(db, { audience: 'customer', tableId: o.table_id, orderId: o.id, kind: 'order_declined', message: `Sorry — we couldn't confirm your table for order ${o.order_no}. Please call your waiter and they'll help.` });
+  notify(db, { audience: 'waiter', tableId: o.table_id, orderId: o.id, kind: 'order_declined', message: `❌ ${o.order_no} at ${table?.name || o.table_id} declined — no customer seated, cancelled.` });
+  res.json(orderWithItems(db, db.prepare('SELECT * FROM orders WHERE id=?').get(o.id)));
+});
+// Open a table proactively: the waiter (own tables) / owner / manager opens
+// the table when customers sit down, so the first order goes straight to
+// the kitchen with no confirm step — the waiter already knows they are
+// seated. A held order at the table is confirmed by opening it.
+r.post('/tables/:code/open', auth(['owner', 'manager', 'waiter']), (req, res) => {
+  const db = req.db;
+  const t = tableByCode(db, req.params.code);
+  if (!t) return res.status(404).json({ error: 'Table not found' });
+  if (req.user.role === 'waiter') {
+    const ids = waiterTableIds(db, req.user);
+    if (ids && !ids.includes(t.id)) return res.status(403).json({ error: 'That table is not yours' });
+  }
+  setSession(db, t.id, 'active', req.user.username);
+  const held = db.prepare("SELECT * FROM orders WHERE table_id=? AND status='Pending' ORDER BY created_at DESC, id DESC LIMIT 1").get(t.id);
+  let confirmed = null;
+  if (held) {
+    db.prepare("UPDATE orders SET status='New', updated_at=datetime('now') WHERE id=?").run(held.id);
+    confirmed = orderWithItems(db, db.prepare('SELECT * FROM orders WHERE id=?').get(held.id));
+    notify(db, { audience: 'cook', tableId: t.id, orderId: held.id, kind: 'order_placed', message: `🍳 Order ${held.order_no} confirmed — ${t.name}: ${confirmed.items.map(i => `${i.qty}× ${i.name}`).join(', ')} (${fmtRs(held.subtotal)})` });
+    notify(db, { audience: 'customer', tableId: t.id, orderId: held.id, kind: 'order_confirmed', message: `✅ Your table is confirmed — order ${held.order_no} is in the kitchen!` });
+  }
+  logActivity(db, req.user, 'session_open', `${t.name} opened by ${req.user.username}${confirmed ? ` — ${confirmed.order_no} confirmed` : ''}`);
+  res.json({ table: tableByCode(db, t.code), confirmed_order: confirmed });
+});
+// A table's session state (public — the guest page renders from it).
+r.get('/table/:code/session', (req, res) => {
+  const t = tableByCode(req.db, req.params.code);
+  if (!t) return res.status(404).json({ error: 'Table not found' });
+  const pending = req.db.prepare("SELECT * FROM orders WHERE table_id=? AND status='Pending' ORDER BY created_at DESC, id DESC LIMIT 1").get(t.id);
+  res.json({ code: t.code, name: t.name, session_status: t.session_status || 'closed', session_started_at: t.session_started_at || null, session_confirmed_by: t.session_confirmed_by || '', has_pending_order: !!pending, pending_order_id: pending?.id || null });
+});
+
 // ---------- KDS ----------
 r.get('/kds', auth(['owner', 'manager', 'cook']), (req, res) => {
   const db = req.db;
@@ -236,7 +360,7 @@ r.get('/kds', auth(['owner', 'manager', 'cook']), (req, res) => {
 r.patch('/orders/:id/status', auth(['owner', 'manager', 'cook', 'waiter', 'cashier']), (req, res) => {
   const db = req.db;
   const { status } = req.body || {};
-  // ONE-WAY PIPELINE: New → Preparing → Ready → Served → Paid → Closed.
+  // ONE-WAY PIPELINE: Pending → New → Preparing → Ready → Served → Paid → Closed.
   // Only the NEXT forward step is allowed (Cancelled from New/Preparing
   // only). Same-status, backwards and skipped steps are 400. Paid is never
   // set here — only the payment flow (POST /bills, from Served, with a
@@ -246,7 +370,7 @@ r.patch('/orders/:id/status', auth(['owner', 'manager', 'cook', 'waiter', 'cashi
   // thing that frees the table and resets the guest page. Payment alone
   // never closes or resets anything.
   if (status === 'Paid') return res.status(400).json({ error: 'Orders are marked Paid by recording a payment, not here.' });
-  const NEXT = { New: ['Preparing', 'Cancelled'], Preparing: ['Ready', 'Cancelled'], Ready: ['Served'], Served: [], Paid: ['Closed'], Closed: [], Cancelled: [] };
+  const NEXT = { Pending: ['New', 'Cancelled'], New: ['Preparing', 'Cancelled'], Preparing: ['Ready', 'Cancelled'], Ready: ['Served'], Served: [], Paid: ['Closed'], Closed: [], Cancelled: [] };
   if (!Object.keys(NEXT).includes(status)) return res.status(400).json({ error: 'Bad status' });
   const o = db.prepare('SELECT * FROM orders WHERE id=?').get(req.params.id);
   if (!o) return res.status(404).json({ error: 'Order not found' });
@@ -256,7 +380,7 @@ r.patch('/orders/:id/status', auth(['owner', 'manager', 'cook', 'waiter', 'cashi
   // customer. The one-way rule still applies to cook/waiter/cashier and
   // to every non-close transition. Closing voids any unpaid generated
   // bill for the order and frees the table (guest page resets on close).
-  const managerClose = status === 'Closed' && ['owner', 'manager'].includes(req.user.role) && ['New', 'Preparing', 'Ready', 'Served', 'Paid'].includes(o.status);
+  const managerClose = status === 'Closed' && ['owner', 'manager'].includes(req.user.role) && ['Pending', 'New', 'Preparing', 'Ready', 'Served', 'Paid'].includes(o.status);
   if (!managerClose && !(NEXT[o.status] || []).includes(status)) return res.status(400).json({ error: `Cannot move an order from ${o.status} to ${status}` });
   // Who may take each step: cook runs the kitchen (Preparing/Ready), waiter
   // serves the food (Served), cashier closes a paid order (Closed);
@@ -264,12 +388,28 @@ r.patch('/orders/:id/status', auth(['owner', 'manager', 'cook', 'waiter', 'cashi
   if (status === 'Closed' && !['owner', 'manager', 'cashier'].includes(req.user.role)) return res.status(403).json({ error: 'Only the owner, manager or cashier can close an order' });
   if (req.user.role === 'cashier' && status !== 'Closed') return res.status(403).json({ error: 'Cashier can only close a paid order' });
   if (req.user.role === 'cook' && !['Preparing', 'Ready'].includes(status)) return res.status(403).json({ error: 'Cook can only move an order to Preparing or Ready' });
-  if (req.user.role === 'waiter' && status !== 'Served') return res.status(403).json({ error: 'Waiter can only mark an order Served' });
+  // The waiter serves the food (Served), confirms a held order (New) and
+  // declines one when nobody is seated (Cancelled — from Pending only).
+  if (req.user.role === 'waiter' && !['Served', 'New', 'Cancelled'].includes(status)) return res.status(403).json({ error: 'Waiter can only mark an order Served, confirm seating, or decline a held order' });
+  if (req.user.role === 'waiter' && status === 'Cancelled' && o.status !== 'Pending') return res.status(403).json({ error: 'Waiter can only decline a held (Pending) order' });
   if (req.user.role === 'waiter') {
     const ids = waiterTableIds(db, req.user);
     if (ids && !ids.includes(o.table_id)) return res.status(403).json({ error: 'That table is not yours' });
   }
   db.prepare("UPDATE orders SET status=?, ready_at=CASE WHEN ?='Ready' THEN datetime('now') ELSE ready_at END, updated_at=datetime('now') WHERE id=?").run(status, status, o.id);
+  // Sessions follow the order: closing the table ends the session (the
+  // link stops working until a new session starts); declining a held
+  // order ends it too. Confirming a held order (Pending → New) OPENS the
+  // session — and the kitchen hears about the order for the first time.
+  if (status === 'Closed') setSession(db, o.table_id, 'closed');
+  if (status === 'Cancelled' && o.status === 'Pending') setSession(db, o.table_id, 'closed');
+  if (status === 'New' && o.status === 'Pending') {
+    setSession(db, o.table_id, 'active', req.user.username);
+    const confirmedOrder = orderWithItems(db, db.prepare('SELECT * FROM orders WHERE id=?').get(o.id));
+    const cTable = db.prepare('SELECT * FROM tables WHERE id=?').get(o.table_id);
+    notify(db, { audience: 'cook', tableId: o.table_id, orderId: o.id, kind: 'order_placed', message: `🍳 Order ${o.order_no} confirmed — ${cTable?.name || o.table_id}: ${confirmedOrder.items.map(i => `${i.qty}× ${i.name}`).join(', ')} (${fmtRs(o.subtotal)})` });
+    notify(db, { audience: 'customer', tableId: o.table_id, orderId: o.id, kind: 'order_confirmed', message: `✅ Your table is confirmed — order ${o.order_no} is in the kitchen!` });
+  }
   if (status === 'Ready' || status === 'Served') db.prepare('UPDATE order_items SET status=? WHERE order_id=?').run(status, o.id);
   // Closing the table resolves any leftover bill request for it — the bill
   // is done, so the floor must show the table Available for a new order.
@@ -568,6 +708,7 @@ r.post('/bills/generate', optionalAuth, (req, res) => {
   const tableSeats = (db.prepare('SELECT seats FROM tables WHERE id=?').get(order.table_id)?.seats) || 1;
   const peopleCount = people != null ? Math.max(1, parseInt(people) || 1) : (splitType === 'equal' ? tableSeats : 1);
   if (order.status === 'Paid') return res.status(400).json({ error: 'Order already paid' });
+  if (order.status === 'Pending') return res.status(400).json({ error: 'Order is waiting for waiter confirmation — the bill can be generated once the table is confirmed' });
   if (order.status === 'Cancelled') return res.status(400).json({ error: 'Order is cancelled' });
   if (req.user?.role === 'waiter') {
     const ids = waiterTableIds(db, req.user);
@@ -915,7 +1056,7 @@ r.get('/admin/report', auth(['owner', 'manager', 'cashier']), (req, res) => {
 r.get('/admin/dashboard', auth(['owner', 'manager', 'cashier', 'waiter']), (req, res) => {
   const today = new Date().toISOString().slice(0, 10);
   const base = {
-    open_orders: req.db.prepare("SELECT COUNT(*) c FROM orders WHERE status IN ('New','Preparing','Ready')").get().c,
+    open_orders: req.db.prepare("SELECT COUNT(*) c FROM orders WHERE status IN ('Pending','New','Preparing','Ready')").get().c,
     open_calls: req.db.prepare("SELECT COUNT(*) c FROM calls WHERE status='open'").get().c,
   };
   if (req.user.role === 'waiter') return res.json(base); // waiters see workload, not money
